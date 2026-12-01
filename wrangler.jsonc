@@ -33,7 +33,6 @@
       "triggers": { "crons": ["* * * * *"] },
       "workers_dev": false,
       "preview_urls": false,
-      "routes": [{ "pattern": "otter.qqboxy.com", "custom_domain": true }],
       "d1_databases": [
         {
           "binding": "DB",
