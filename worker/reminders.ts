@@ -17,7 +17,7 @@ const invalidRecipient = '請選擇有效的提醒對象。'
 
 export const reminders = new Hono<WorkerEnv>()
 
-function readSchedule(body: Record<string, unknown> | null, now: number) {
+function readSchedule(body: Record<string, unknown> | null, now: number, existing?: ScheduledReminder) {
   const message = typeof body?.message === 'string' ? body.message.trim() : ''
   const frequency = frequencies.find((value) => value === body?.frequency)
   const time = body?.time
@@ -36,6 +36,10 @@ function readSchedule(body: Record<string, unknown> | null, now: number) {
     days = [...new Set<number>(input)].sort((a, b) => a - b)
   }
   const schedule: ReminderInput = { message, audience, frequency, date, time, days }
+  if (existing && existing.frequency === frequency && existing.date === date &&
+    existing.time === time && existing.days.join(',') === days.join(',')) {
+    return { ...schedule, startsAt: existing.startsAt }
+  }
   const startsAt = nextReminderAt(schedule, now)
   return startsAt === null ? null : { ...schedule, startsAt }
 }
@@ -75,7 +79,7 @@ export class ReminderSchedule extends DurableObject<WorkerEnv['Bindings']> {
     return result
   }
 
-  create(username: string, schedule: ReminderInput & { startsAt: number }) {
+  create(username: string, schedule: ReminderInput & { startsAt: number | null }) {
     return this.ctx.blockConcurrencyWhile(() => this.#write(async () => {
       const [created] = await drizzle(this.env.DB).insert(reminderTable).values({
         ...schedule,
@@ -94,7 +98,7 @@ export class ReminderSchedule extends DurableObject<WorkerEnv['Bindings']> {
       const identity = eq(reminderTable.id, id)
       const [existing] = await db.select().from(reminderTable).where(identity)
       if (!existing) return { status: 404 } as const
-      const schedule = input && readSchedule({ ...existing, ...input }, Date.now())
+      const schedule = input && readSchedule({ ...existing, ...input }, Date.now(), existing)
       if (!schedule) return { status: 400 } as const
       const recipient = readRecipient(this.env, input?.recipient, input?.audience === 'self' ? username : existing.username)
       if (recipient === null) return { status: 400, error: invalidRecipient } as const

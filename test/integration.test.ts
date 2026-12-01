@@ -85,7 +85,9 @@ test('Worker protects assets and two administrators share announcements and expe
   const activeHash = createHmac('sha256', Buffer.from(sessionKey, 'hex')).update(activeToken).digest('hex')
   const initialExpiry = Date.now() + 60_000
   await run(process.execPath, [wrangler, 'd1', 'execute', 'DB', '--local', '--persist-to', state, '--command',
-    `INSERT INTO sessions VALUES ('${expiredHash}', 'test-one', 1), ('${activeHash}', 'test-two', ${initialExpiry})`,
+    `INSERT INTO sessions VALUES ('${expiredHash}', 'test-one', 1), ('${activeHash}', 'test-two', ${initialExpiry});
+     INSERT INTO reminders (id, username, revision, message, frequency, date, time, days, next_at)
+     VALUES ('past-reminder', 'test-one', 'seed', '過期提醒', 'once', '2020-01-01', '12:00', '[]', 1577851200000);`,
   ], wranglerOptions)
 
   const entrypoint = join(directory, 'worker.ts')
@@ -241,6 +243,17 @@ test('Worker protects assets and two administrators share announcements and expe
       accounts: ['test-one', 'test-two'], current: 'test-one',
     })
     await status('/reminders', 200, first)
+    const past = path + '/past-reminder'
+    const updatedPast = await request(past, 'PATCH', second, {
+      message: '過期提醒', audience: 'self', recipient: 'test-two', frequency: 'once', date: '2020-01-01', time: '12:00', days: [],
+    })
+    assert.equal(updatedPast.status, 200)
+    assert.deepEqual(await updatedPast.json(), {
+      id: 'past-reminder', message: '過期提醒', audience: 'self', recipient: 'test-two',
+      frequency: 'once', date: '2020-01-01', time: '12:00', days: [], nextAt: null, isMine: true,
+    })
+    assert.equal((await request(past, 'PATCH', second, { time: '12:01' })).status, 400)
+    assert.equal((await request(past, 'DELETE', second)).status, 204)
     const startingAt = Math.ceil(Date.now() / 60_000) * 60_000 + 120_000
     const taipei = new Date(startingAt + 8 * 3_600_000).toISOString()
     const once = { message: ' 倒垃圾 ', frequency: 'once', date: taipei.slice(0, 10), time: taipei.slice(11, 16) }
