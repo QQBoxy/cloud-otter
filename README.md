@@ -78,6 +78,8 @@ node --input-type=module -e "import { generateKeyPairSync } from 'node:crypto'; 
 
 部署流程會在切換 Worker 版本前套用正式 D1 migration，部署用的 Cloudflare API Token 需能寫入正式 D1。
 
+正式站自訂網域 `otter.qqboxy.com` 由 Cloudflare 控制台的 Worker「Domains & Routes」管理。CI 部署會更新 Worker 和 Cron 排程。
+
 驗收後，在 GitHub 的 Releases 頁面確認草稿內容，再按 **Publish release** 發布。
 
 修改發版流程後，在本機執行 `bash test/release-draft.test.sh`，檢查標籤與草稿的建立和重跑行為。
