@@ -6,3 +6,7 @@ ADMIN_2_PASSWORD_HASH=
 
 # 用 openssl rand -hex 32 產生金鑰。
 SESSION_KEY=
+
+# Web Push。金鑰產生方式請見 README。
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_KEY=

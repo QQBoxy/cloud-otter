@@ -1,3 +1,7 @@
+self.addEventListener('install', (event) => {
+  event.waitUntil(self.skipWaiting())
+})
+
 self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim())
 })
@@ -24,4 +28,18 @@ self.addEventListener('fetch', (event) => {
     status: 503,
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
   })))
+})
+
+self.addEventListener('push', (event) => {
+  const data = event.data?.json()
+  event.waitUntil(self.registration.showNotification('海獺盒子', {
+    body: data?.message ?? '你有一則新的提醒。',
+    tag: data?.tag,
+    icon: '/icons/otter-192.png',
+  }))
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  event.waitUntil(self.clients.openWindow('/reminders'))
 })

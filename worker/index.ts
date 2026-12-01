@@ -4,6 +4,8 @@ import { legacyLedgerPath, pages, transactionPage } from '../shared/pages.ts'
 import { requireSession } from './access.ts'
 import { announcements } from './announcements.ts'
 import type { WorkerEnv } from './http.ts'
+import { pushSubscriptions } from './push.ts'
+import { reminders, sendDueReminders } from './reminders.ts'
 import { sessions } from './sessions.ts'
 import { transactions } from './transactions.ts'
 
@@ -33,6 +35,8 @@ app.get('/api/health', (c) => c.json({ ok: true }))
 app.route('/api/sessions', sessions)
 app.route('/api/announcements', announcements)
 app.route('/api/transactions', transactions)
+app.route('/api/reminders', reminders)
+app.route('/api/push-subscriptions', pushSubscriptions)
 
 app.get(legacyLedgerPath, (c) => c.redirect(transactionPage.path + new URL(c.req.url).search, 308))
 for (const { path } of pages) {
@@ -44,4 +48,9 @@ app.get('*', (c) => c.req.path.startsWith('/api/')
 
 app.onError((_error, c) => c.json({ error: '服務暫時無法使用，請稍後再試。' }, 500))
 
-export default app
+export { ReminderSchedule } from './reminders.ts'
+
+export default {
+  fetch: app.fetch,
+  scheduled: (controller, env) => sendDueReminders(env, controller.scheduledTime),
+} satisfies ExportedHandler<WorkerEnv['Bindings']>

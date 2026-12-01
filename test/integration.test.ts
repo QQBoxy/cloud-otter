@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { createHmac } from 'node:crypto'
+import { createECDH, createHmac } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { unstable_startWorker } from 'wrangler'
 import type { TransactionPage, YearSummary } from '../shared/ledger.ts'
+import { pushSubscriptionId, type Reminder } from '../shared/reminders.ts'
 import '../scripts/dev-env.ts'
 import { MAX_ANNOUNCEMENTS } from '../worker/announcement-input.ts'
 import { hashPassword } from '../worker/password.ts'
@@ -22,6 +23,7 @@ const environment = {
 }
 const testPassword = 'test-only announcement password'
 const sessionKey = 'ab'.repeat(32)
+const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
 
 test('The transaction migration preserves old rows, price precision and issued IDs', async () => {
   const db = new DatabaseSync(':memory:')
@@ -63,12 +65,16 @@ test('Worker protects assets and two administrators share announcements and expe
   })
 
   const [firstHash, secondHash] = await Promise.all([hashPassword(testPassword), hashPassword(testPassword)])
+  const vapid = createECDH('prime256v1')
+  vapid.generateKeys()
   await writeFile(envFile, [
     'ADMIN_1_USERNAME=test-one',
     'ADMIN_1_PASSWORD_HASH=' + firstHash,
     'ADMIN_2_USERNAME=test-two',
     'ADMIN_2_PASSWORD_HASH=' + secondHash,
     'SESSION_KEY=' + sessionKey,
+    'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
+    'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
 
   const wranglerOptions = { env: { ...environment, WRANGLER_LOG_PATH: join(directory, 'wrangler.log') } }
@@ -79,11 +85,38 @@ test('Worker protects assets and two administrators share announcements and expe
   const activeHash = createHmac('sha256', Buffer.from(sessionKey, 'hex')).update(activeToken).digest('hex')
   const initialExpiry = Date.now() + 60_000
   await run(process.execPath, [wrangler, 'd1', 'execute', 'DB', '--local', '--persist-to', state, '--command',
-    `INSERT INTO sessions VALUES ('${expiredHash}', 'test-one', 1), ('${activeHash}', 'test-two', ${initialExpiry})`,
+    `INSERT INTO sessions VALUES ('${expiredHash}', 'test-one', 1), ('${activeHash}', 'test-two', ${initialExpiry});
+     INSERT INTO reminders (id, username, revision, message, frequency, date, time, days, next_at)
+     VALUES ('past-reminder', 'test-one', 'seed', '過期提醒', 'once', '2020-01-01', '12:00', '[]', 1577851200000);`,
   ], wranglerOptions)
 
+  const entrypoint = join(directory, 'worker.ts')
+  await writeFile(entrypoint, `
+    export { ReminderSchedule } from ${JSON.stringify(resolve('worker/index.ts'))}
+    import worker from ${JSON.stringify(resolve('worker/index.ts'))}
+    const pushCounts = { first: 0, second: 0 }
+    const fetch = globalThis.fetch.bind(globalThis)
+    globalThis.fetch = async (url, init) => {
+      const recipient = url === ${JSON.stringify(testPushEndpoint)} ? 'first'
+        : url === ${JSON.stringify(testPushEndpoint + '-second')} ? 'second' : null
+      if (!recipient) return fetch(url, init)
+      const headers = new Headers(init.headers)
+      const valid = init.method === 'POST' && init.redirect === 'manual' && init.body.byteLength > 16 &&
+        headers.get('content-encoding') === 'aes128gcm' && headers.get('authorization')?.startsWith('vapid t=')
+      if (valid) pushCounts[recipient]++
+      return new Response(null, { status: valid ? 201 : 400 })
+    }
+    export default {
+      ...worker,
+      fetch(request, env, ctx) {
+        if (new URL(request.url).pathname === '/__test/push-counts') return Response.json(pushCounts)
+        return worker.fetch(request, env, ctx)
+      },
+    }
+  `)
   worker = await unstable_startWorker({
     config: 'wrangler.jsonc',
+    entrypoint,
     envFiles: [envFile],
     dev: {
       remote: false,
@@ -201,6 +234,104 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.match(await (await status('/transaction', 200, second)).text(), favicon)
   assert.match(await (await status('/transaction/total', 200, second)).text(), favicon)
   assert.equal((await status('/api/sessions/current', 200, second).then((r) => r.json()) as { username: string }).username, 'test-two')
+
+  await t.test('family members share reminder rules and push only to the selected recipients', async () => {
+    const path = '/api/reminders'
+    await status(path, 401)
+    await status(path + '/recipients', 401)
+    assert.deepEqual(await (await status(path + '/recipients', 200, first)).json(), {
+      accounts: ['test-one', 'test-two'], current: 'test-one',
+    })
+    await status('/reminders', 200, first)
+    const past = path + '/past-reminder'
+    const updatedPast = await request(past, 'PATCH', second, {
+      message: '過期提醒', audience: 'self', recipient: 'test-two', frequency: 'once', date: '2020-01-01', time: '12:00', days: [],
+    })
+    assert.equal(updatedPast.status, 200)
+    assert.deepEqual(await updatedPast.json(), {
+      id: 'past-reminder', message: '過期提醒', audience: 'self', recipient: 'test-two',
+      frequency: 'once', date: '2020-01-01', time: '12:00', days: [], nextAt: null, isMine: true,
+    })
+    assert.equal((await request(past, 'PATCH', second, { time: '12:01' })).status, 400)
+    assert.equal((await request(past, 'DELETE', second)).status, 204)
+    const startingAt = Math.ceil(Date.now() / 60_000) * 60_000 + 120_000
+    const taipei = new Date(startingAt + 8 * 3_600_000).toISOString()
+    const once = { message: ' 倒垃圾 ', frequency: 'once', date: taipei.slice(0, 10), time: taipei.slice(11, 16) }
+    const trigger = async (at: number) => {
+      const query = new URLSearchParams({ cron: '* * * * *', time: String(at), format: 'json' })
+      const response = await request('/cdn-cgi/local/scheduled?' + query)
+      const body = await response.text()
+      assert.equal(response.status, 200, body)
+      assert.equal(JSON.parse(body).outcome, 'ok', body)
+    }
+    await trigger(startingAt - 60_000)
+    assert.equal((await request(path, 'POST', first, { ...once, date: '2027-02-30' })).status, 400)
+    assert.equal((await request(path, 'POST', first, { ...once, frequency: 'weekly', days: [] })).status, 400)
+    assert.equal((await request(path, 'POST', first, { ...once, audience: 'unknown' })).status, 400)
+    assert.equal((await request(path, 'POST', first, { ...once, recipient: 'unknown' })).status, 400)
+    const create = async (input: object, owner = first) => {
+      const response = await request(path, 'POST', owner, input)
+      assert.equal(response.status, 201)
+      return await response.json() as Reminder
+    }
+    const one = await create(once)
+    assert.equal(one.message, '倒垃圾')
+    assert.equal(one.audience, 'self')
+    assert.equal(one.recipient, 'test-one')
+    assert.equal(one.nextAt, startingAt)
+    const member = path + '/' + one.id
+    assert.deepEqual(await (await status(path, 200, second)).json(), [{ ...one, isMine: false }])
+    const edited = await request(member, 'PATCH', second, { message: '記得倒垃圾' })
+    assert.equal(edited.status, 200)
+    assert.equal((await edited.json() as Reminder).isMine, false)
+
+    const endpoint = testPushEndpoint
+    const devicePath = '/api/push-subscriptions/' + await pushSubscriptionId(endpoint)
+    const device = { endpoint, keys: { p256dh: vapid.getPublicKey().toString('base64url'), auth: Buffer.alloc(16).toString('base64url') } }
+    assert.equal((await request(devicePath, 'PUT', first, { ...device, endpoint: 'https://localhost/test' })).status, 400)
+    assert.equal((await request(devicePath, 'PUT', first, device)).status, 201)
+    assert.equal((await request(devicePath, 'PUT', first, device)).status, 204)
+    assert.equal((await request(devicePath + '/test-notifications', 'POST', second)).status, 404)
+    assert.equal((await request(devicePath + '/test-notifications', 'POST', first)).status, 202)
+    assert.deepEqual(await (await status('/api/push-subscriptions', 200, second)).json(), {
+      publicKey: vapid.getPublicKey().toString('base64url'), devices: [],
+    })
+    const otherEndpoint = endpoint + '-second'
+    const otherDevicePath = '/api/push-subscriptions/' + await pushSubscriptionId(otherEndpoint)
+    assert.equal((await request(otherDevicePath, 'PUT', second, { ...device, endpoint: otherEndpoint })).status, 201)
+    const counts = async () => (await request('/__test/push-counts')).json()
+
+    await create({ ...once, frequency: 'daily' })
+    const weekday = new Date(taipei).getUTCDay()
+    await create({ ...once, frequency: 'weekly', days: [weekday] })
+    const cancelled = await create({ ...once, recipient: 'test-two' })
+    assert.equal(cancelled.recipient, 'test-two')
+    assert.equal((await request(path + '/' + cancelled.id, 'DELETE', second)).status, 204)
+
+    const tomorrow = new Date(startingAt + 8 * 3_600_000 + 86_400_000).toISOString().slice(0, 10)
+    const rescheduled = await create({ ...once, date: tomorrow })
+    assert.equal((await request(path + '/' + rescheduled.id, 'PATCH', second, { date: once.date, audience: 'family' })).status, 200)
+    const reassigned = await create({ ...once, date: tomorrow, audience: 'family' })
+    const changeRecipient = await request(path + '/' + reassigned.id, 'PATCH', first, { audience: 'self', recipient: 'test-two' })
+    assert.equal(changeRecipient.status, 200)
+    assert.equal((await changeRecipient.json() as Reminder).recipient, 'test-two')
+
+    const reminders = async () => (await status(path, 200, first)).json()
+    const rulesBeforeDispatch = await reminders()
+    const startingCounts = await counts()
+    assert.deepEqual(startingCounts, { first: 1, second: 0 })
+    await trigger(startingAt - 60_000)
+    assert.deepEqual(await counts(), startingCounts)
+    await Promise.all([trigger(startingAt), trigger(startingAt)])
+    assert.deepEqual(await counts(), { first: 5, second: 1 })
+    await trigger(startingAt + 60_000)
+    assert.deepEqual(await counts(), { first: 5, second: 1 })
+    await trigger(startingAt + 86_400_000)
+    assert.deepEqual(await counts(), { first: 6, second: 2 })
+    await trigger(startingAt + 7 * 86_400_000)
+    assert.deepEqual(await counts(), { first: 8, second: 2 })
+    assert.deepEqual(await reminders(), rulesBeforeDispatch)
+  })
 
   const collection = '/api/announcements'
   const add = (text: string) => request(collection, 'POST', first, { text })

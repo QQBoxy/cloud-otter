@@ -1,4 +1,5 @@
 import type { Context } from 'hono'
+import type { ReminderSchedule } from './reminders.ts'
 
 export type Session = { username: string; expires_at: number }
 
@@ -6,12 +7,16 @@ export type WorkerEnv = {
   Bindings: {
     ASSETS: Fetcher
     DB: D1Database
+    REMINDER_SCHEDULE: DurableObjectNamespace<ReminderSchedule>
     LOGIN_IP_LIMIT: { limit(input: { key: string }): Promise<{ success: boolean }> }
     ADMIN_1_USERNAME: string
     ADMIN_1_PASSWORD_HASH: string
     ADMIN_2_USERNAME: string
     ADMIN_2_PASSWORD_HASH: string
     SESSION_KEY: string
+    VAPID_PUBLIC_KEY?: string
+    VAPID_PRIVATE_KEY?: string
+    VAPID_SUBJECT?: string
   }
   Variables: { session: Session; tokenHash: string }
 }
