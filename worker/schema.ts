@@ -1,4 +1,5 @@
 import { index, integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core'
+import { frequencies, reminderAudiences } from '../shared/reminders.ts'
 
 export const sessionTable = sqliteTable('sessions', {
   tokenHash: text('token_hash').primaryKey(),
@@ -32,3 +33,24 @@ export const transactionTable = sqliteTable('transactions', {
   taipeiMonth: text('taipei_month').notNull(),
   deleted: integer({ mode: 'boolean' }).notNull().default(false),
 }, (table) => [index('transactions_month').on(table.deleted, table.taipeiMonth, table.occurredAt, table.id)])
+
+export const reminderTable = sqliteTable('reminders', {
+  id: text().primaryKey(),
+  username: text().notNull(),
+  revision: text().notNull(),
+  message: text().notNull(),
+  audience: text({ enum: reminderAudiences }).notNull().default('self'),
+  frequency: text({ enum: frequencies }).notNull(),
+  date: text(),
+  time: text().notNull(),
+  days: text({ mode: 'json' }).$type<number[]>().notNull(),
+  startsAt: integer('next_at'),
+}, (table) => [index('reminders_due').on(table.startsAt), index('reminders_owner').on(table.username)])
+
+export const pushSubscriptionTable = sqliteTable('push_subscriptions', {
+  id: text().primaryKey(),
+  username: text().notNull(),
+  endpoint: text().notNull(),
+  p256dh: text().notNull(),
+  auth: text().notNull(),
+}, (table) => [index('push_subscriptions_owner').on(table.username)])

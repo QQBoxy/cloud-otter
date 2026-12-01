@@ -47,6 +47,22 @@ pnpm test
 
 在 iPhone 的 Safari 用「分享 → 加入主畫面」，或在 Android 的 Chrome 選「安裝應用程式／加入主畫面」。從圖示開啟時沿用網站的登入檢查。Web App 的登入效期在成功使用後重新起算 7 天。離線開啟會顯示連線提示。
 
+## 提醒
+
+兩個帳號共用「提醒」清單，都可以新增、編輯和刪除。每筆提醒可勾選一位或兩位收件人，新增時預先勾選目前登入的帳號。提醒可指定日期、每天或每週執行，每週可選多個星期幾，時間以台灣時間為準。
+
+在各台要接收提醒的裝置按「啟用推播」，再按「發送測試推播」確認。iPhone 或 iPad 需先將海獺盒子加入主畫面，並從主畫面開啟後授權。推播會送到收件帳號所有已啟用的裝置，登出後仍可接收。若使用共用裝置，可以在登出前停用推播。同一個瀏覽器訂閱重新啟用後會歸到當下登入的帳號。
+
+### Web Push 金鑰
+
+執行以下指令產生一組 P-256 VAPID 金鑰並保管輸出。在本機將輸出填入 `.dev.vars`。正式環境則在 Cloudflare 的 production Worker 設定 `VAPID_PUBLIC_KEY` 和 `VAPID_PRIVATE_KEY` 為 Secrets。推播亦可透過 `VAPID_SUBJECT` 設定聯絡網址或 `mailto:`，預設使用海獺盒子網址。保留同一組金鑰，換金鑰時各裝置需重新訂閱。
+
+```sh
+node --input-type=module -e "import { generateKeyPairSync } from 'node:crypto'; const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }); const { x, y, d } = privateKey.export({ format: 'jwk' }); const key = Buffer.concat([Buffer.from([4]), Buffer.from(x, 'base64url'), Buffer.from(y, 'base64url')]); console.log('VAPID_PUBLIC_KEY=' + key.toString('base64url')); console.log('VAPID_PRIVATE_KEY=' + d)"
+```
+
+部署後，Cron 每分鐘從快取找出該分鐘的提醒，依設定的提醒對象發送。新增、修改或刪除提醒時會完整更新快取。地端可手動觸發排程。 [Cloudflare Cron 本機測試](https://developers.cloudflare.com/workers/configuration/cron-triggers/#test-cron-triggers-locally)
+
 ## 交易 API
 
 - `GET /api/transactions?month=2026-11&offset=0&limit=10` 查詢台灣時間的月明細。回傳當頁的 `data`、整月筆數 `total` 和整月支出 `price`（新台幣元）。預設從第 0 筆開始，每頁 10 筆，最多 100 筆。同一交易時間依交易 ID 由新到舊排列。

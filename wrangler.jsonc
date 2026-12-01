@@ -24,8 +24,13 @@
       "simple": { "limit": 10, "period": 60 }
     }
   ],
+  "triggers": { "crons": ["* * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" }] },
+  "migrations": [{ "tag": "reminder-schedule-v1", "new_sqlite_classes": ["ReminderSchedule"] }],
   "env": {
     "production": {
+      "durable_objects": { "bindings": [{ "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" }] },
+      "triggers": { "crons": ["* * * * *"] },
       "workers_dev": false,
       "preview_urls": false,
       "routes": [{ "pattern": "otter.qqboxy.com", "custom_domain": true }],

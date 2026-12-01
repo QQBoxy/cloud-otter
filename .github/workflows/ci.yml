@@ -78,9 +78,8 @@ jobs:
           done
 
           version_tag="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          pnpm exec wrangler versions upload --env production --tag "$version_tag"
           pnpm exec wrangler d1 migrations apply DB --remote --env production
-          pnpm exec wrangler versions deploy --env production --version-tag "$version_tag" --yes
+          pnpm exec wrangler deploy --env production --tag "$version_tag"
           echo 'deployed=true' >> "$GITHUB_OUTPUT"
 
   release:

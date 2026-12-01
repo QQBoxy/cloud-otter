@@ -2,10 +2,11 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import 'element-plus/es/components/button/style/css'
-import { board, features, menu, navigation, pages, transactionPage, transactionTotalPage } from '../shared/pages.ts'
+import { board, features, menu, navigation, pages, remindersPage, transactionPage, transactionTotalPage } from '../shared/pages.ts'
 import AnnouncementsPage from './AnnouncementsPage.vue'
 import BoardPage from './BoardPage.vue'
 import LedgerPage from './LedgerPage.vue'
+import RemindersPage from './RemindersPage.vue'
 import { ApiError, renewalPath, request } from './request'
 
 const route = shallowRef(new URL(window.location.href))
@@ -91,6 +92,7 @@ watch(current, async (page, _previousPage, onCleanup) => {
       <BoardPage v-if="current.path === board.path" />
       <AnnouncementsPage v-else-if="current.path === '/announcements'" />
       <LedgerPage v-else-if="activePage.path === transactionPage.path" :route="route" @navigate="navigate" />
+      <RemindersPage v-else-if="current.path === remindersPage.path" />
       <main v-else class="page">
         <h1>功能表</h1>
         <ul class="feature-list">
