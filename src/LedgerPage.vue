@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElAlert, ElButton, ElEmpty, ElPopconfirm } from 'element-plus'
+import { ElAlert, ElButton, ElConfigProvider, ElDatePicker, ElEmpty, ElForm, ElFormItem, ElInput, ElOption, ElPopconfirm, ElSelect } from 'element-plus'
+import zhTw from 'element-plus/es/locale/lang/zh-tw'
 import 'element-plus/es/components/alert/style/css'
 import 'element-plus/es/components/button/style/css'
+import 'element-plus/es/components/date-picker/style/css'
 import 'element-plus/es/components/empty/style/css'
+import 'element-plus/es/components/form/style/css'
+import 'element-plus/es/components/form-item/style/css'
+import 'element-plus/es/components/input/style/css'
 import 'element-plus/es/components/popconfirm/style/css'
+import 'element-plus/es/components/select/style/css'
 import { taipeiDate, TRANSACTIONS_PER_PAGE, type Transaction, type TransactionPage, type YearSummary } from '../shared/ledger.ts'
 import { transactionPage, transactionTotalPage } from '../shared/pages.ts'
 import { ApiError, request } from './request'
@@ -38,7 +44,7 @@ const blankDraft = () => ({ name: '', price: '', day: today() })
 const newDraft = ref(blankDraft())
 const editDraft = ref<(ReturnType<typeof blankDraft> & { id: number; originalDay: string }) | null>(null)
 const draft = computed(() => editDraft.value ?? newDraft.value)
-const nameInput = ref<HTMLInputElement | null>(null)
+const nameInput = ref<InstanceType<typeof ElInput> | null>(null)
 const heading = ref<HTMLElement | null>(null)
 const busy = ref(false)
 const error = ref('')
@@ -106,13 +112,17 @@ function readRoute(url: URL) {
   loadedMonth.value = ''
 }
 
-function changePeriod(event: Event, unit: 'year' | 'month') {
-  const value = (event.target as HTMLSelectElement).value
+function changePeriod(value: string, unit: 'year' | 'month') {
   return run(async () => {
     setMonth(unit === 'year' ? value + month.value.slice(4) : selectedYear.value + '-' + value)
     window.history.replaceState(null, '', periodUrl(view.value, month.value))
     await load(1)
   })
+}
+
+function isDateOutOfRange(date: Date) {
+  const year = date.getFullYear()
+  return year < 1000 || year > 9999
 }
 
 function switchView(nextView: typeof view.value, value = month.value) {
@@ -220,11 +230,27 @@ onUnmounted(() => { leftLedger = true })
 
     <ElAlert v-if="error" :title="error" type="error" :closable="false" />
 
-    <form v-if="view === 'entries'" class="panel panel-form ledger-form" @submit.prevent="save">
+    <ElForm v-if="view === 'entries'" class="panel panel-form ledger-form" label-position="top" :disabled="busy" @submit.prevent="save">
       <h2>{{ editDraft ? '編輯支出' : '新增支出' }}</h2>
-      <label class="form-field">品項 <input ref="nameInput" v-model="draft.name" required maxlength="500" :disabled="busy"></label>
-      <label class="form-field">金額（NT$） <input v-model="draft.price" inputmode="decimal" required :disabled="busy"></label>
-      <label class="form-field">交易日期 <input v-model="draft.day" type="date" min="1000-01-01" max="9999-12-31" required :disabled="busy"></label>
+      <ElFormItem label="品項" for="transaction-name">
+        <ElInput id="transaction-name" ref="nameInput" v-model="draft.name" maxlength="500" />
+      </ElFormItem>
+      <ElFormItem label="金額（NT$）" for="transaction-price">
+        <ElInput id="transaction-price" v-model="draft.price" inputmode="decimal" />
+      </ElFormItem>
+      <ElFormItem label="交易日期" for="transaction-date">
+        <ElConfigProvider :locale="zhTw">
+          <ElDatePicker
+            id="transaction-date"
+            v-model="draft.day"
+            type="date"
+            format="YYYY/MM/DD"
+            value-format="YYYY-MM-DD"
+            :disabled-date="isDateOutOfRange"
+            :clearable="false"
+          />
+        </ElConfigProvider>
+      </ElFormItem>
       <div class="actions">
         <ElButton
           type="primary"
@@ -234,20 +260,20 @@ onUnmounted(() => { leftLedger = true })
         >{{ editDraft ? '儲存' : '新增' }}</ElButton>
         <ElButton v-if="editDraft" :disabled="busy" @click="closeEdit">取消</ElButton>
       </div>
-    </form>
+    </ElForm>
 
-    <div class="ledger-period">
-      <label class="form-field">年份
-        <select :value="selectedYear" :disabled="busy || !!editDraft" @change="changePeriod($event, 'year')">
-          <option v-for="year in years" :key="year" :value="year">{{ year }}</option>
-        </select>
-      </label>
-      <label v-if="view === 'entries'" class="form-field">月份
-        <select :value="month.slice(5)" :disabled="busy || !!editDraft" @change="changePeriod($event, 'month')">
-          <option v-for="n in 12" :key="n" :value="String(n).padStart(2, '0')">{{ n }} 月</option>
-        </select>
-      </label>
-    </div>
+    <ElForm class="ledger-period" label-position="top" :disabled="busy || !!editDraft" @submit.prevent>
+      <ElFormItem label="年份" for="ledger-year">
+        <ElSelect id="ledger-year" :model-value="selectedYear" :teleported="false" @change="changePeriod($event, 'year')">
+          <ElOption v-for="year in years" :key="year" :label="year" :value="year" />
+        </ElSelect>
+      </ElFormItem>
+      <ElFormItem v-if="view === 'entries'" label="月份" for="ledger-month">
+        <ElSelect id="ledger-month" :model-value="month.slice(5)" :teleported="false" @change="changePeriod($event, 'month')">
+          <ElOption v-for="n in 12" :key="n" :label="n + ' 月'" :value="String(n).padStart(2, '0')" />
+        </ElSelect>
+      </ElFormItem>
+    </ElForm>
 
     <p v-if="busy && loadedMonth !== month" role="status">載入中…</p>
     <template v-if="loadedMonth === month">
@@ -313,11 +339,11 @@ onUnmounted(() => { leftLedger = true })
         <h2>每月支出趨勢</h2>
         <ol class="panel ledger-trend">
           <li v-for="(row, index) in summary.months" :key="row.month">
-            <button type="button" :disabled="busy" @click="switchView('entries', row.month)">
+            <ElButton text :disabled="busy" @click="switchView('entries', row.month)">
               <span>{{ index + 1 }} 月</span>
               <span class="ledger-track" aria-hidden="true"><span :style="{ width: (100 * row.price / maxMonth) + '%' }"></span></span>
               <span>{{ formatMoney(row.price) }}</span>
-            </button>
+            </ElButton>
           </li>
         </ol>
       </section>
@@ -330,6 +356,8 @@ onUnmounted(() => { leftLedger = true })
 .ledger-total h2, .ledger-total + h2 { font-size: 1.125rem; margin: 0; }
 .ledger .management-section-heading { flex-wrap: wrap; }
 .ledger-period { display: flex; flex-wrap: wrap; align-items: end; gap: .65rem; }
+.ledger-period :deep(.el-form-item) { flex: 1 1 8rem; max-width: 11rem; margin: 0; }
+.ledger-form { grid-template-columns: minmax(0, 1fr); }
 @media (min-width: 43rem) {
   .ledger-form { grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); }
   .ledger-form h2, .ledger-form .actions { grid-column: 1 / -1; }
@@ -349,13 +377,11 @@ onUnmounted(() => { leftLedger = true })
   .ledger-page-status { position: static; width: auto; height: auto; clip-path: none; padding-inline: .5rem; }
 }
 .ledger-trend { list-style: none; padding-block: .4rem; }
-.ledger-trend button {
+.ledger-trend .el-button { width: 100%; height: auto; color: inherit; font: inherit; padding: .15rem 0; }
+.ledger-trend :deep(.el-button > span) {
   width: 100%; display: grid; grid-template-columns: 2.6rem minmax(1.25rem, 1fr) auto;
-  min-height: var(--control-height);
-  align-items: center; gap: .6rem; border: 0; background: transparent; color: inherit;
-  text-align: start; font: inherit; padding: .15rem 0;
+  align-items: center; gap: .6rem; text-align: start;
 }
-.ledger-trend button:hover { background: #f3f7f5; }
 .ledger-track { display: block; height: .65rem; background: #e1f0ea; border-radius: .3rem; }
 .ledger-track span { display: block; height: 100%; border-radius: inherit; background: #176753; }
 
