@@ -109,7 +109,7 @@ onMounted(() => run(load))
 
     <ElAlert v-if="error" :title="error" type="error" :closable="false" />
 
-    <ElForm class="panel panel-form" label-position="top" @submit.prevent="save">
+    <ElForm class="panel panel-form" label-position="top" :disabled="busy" @submit.prevent="save">
       <h2>{{ editDraft ? '編輯公告' : '新增公告' }}</h2>
       <ElFormItem label="公告內容" for="announcement-text">
         <ElInput
@@ -119,7 +119,6 @@ onMounted(() => run(load))
           type="textarea"
           :rows="3"
           :maxlength="500"
-          :disabled="busy"
           show-word-limit
         />
       </ElFormItem>

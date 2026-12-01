@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref } from 'vue'
-import { ElAlert, ElButton, ElEmpty } from 'element-plus'
+import { ElAlert, ElButton, ElEmpty, ElForm, ElFormItem, ElInput } from 'element-plus'
 import 'element-plus/es/components/alert/style/css'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/empty/style/css'
+import 'element-plus/es/components/form/style/css'
+import 'element-plus/es/components/form-item/style/css'
+import 'element-plus/es/components/input/style/css'
 import { readAnnouncements, type Announcement } from './announcements'
 import { ApiError, request } from './request'
 import { parsePrice, transactionCollection } from './transactions'
@@ -15,7 +18,7 @@ const priceInput = ref('')
 const saving = ref(false)
 const saved = ref(false)
 const expenseError = ref('')
-const nameField = ref<HTMLInputElement | null>(null)
+const nameField = ref<InstanceType<typeof ElInput> | null>(null)
 
 async function saveExpense() {
   if (saving.value || !name.value.trim()) return
@@ -77,19 +80,26 @@ onMounted(async () => {
     </section>
     <section class="board-section" aria-labelledby="quick-expense-title">
       <h2 id="quick-expense-title">快速記帳</h2>
-      <form class="panel panel-form quick-expense" aria-labelledby="quick-expense-title" :aria-busy="saving" @submit.prevent="saveExpense">
-        <label class="form-field">名稱
-          <input ref="nameField" v-model="name" name="name" maxlength="500" required :disabled="saving">
-        </label>
-        <label class="form-field">價格（NT$）
-          <input v-model="priceInput" name="price" inputmode="decimal" required :disabled="saving">
-        </label>
+      <ElForm
+        class="panel panel-form quick-expense"
+        label-position="top"
+        aria-labelledby="quick-expense-title"
+        :aria-busy="saving"
+        :disabled="saving"
+        @submit.prevent="saveExpense"
+      >
+        <ElFormItem label="名稱" for="quick-expense-name">
+          <ElInput id="quick-expense-name" ref="nameField" v-model="name" name="name" maxlength="500" required />
+        </ElFormItem>
+        <ElFormItem label="價格（NT$）" for="quick-expense-price">
+          <ElInput id="quick-expense-price" v-model="priceInput" name="price" inputmode="decimal" required />
+        </ElFormItem>
         <div class="actions">
           <ElButton type="primary" native-type="submit" :loading="saving" :disabled="!name.trim() || !priceInput.trim()">新增</ElButton>
         </div>
         <p v-if="saved" class="expense-status" role="status">已新增支出。</p>
         <ElAlert v-if="expenseError" :title="expenseError" type="error" :closable="false" class="expense-status" />
-      </form>
+      </ElForm>
     </section>
   </main>
 </template>

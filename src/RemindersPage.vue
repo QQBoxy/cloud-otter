@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
-import { ElAlert, ElButton, ElEmpty, ElOption, ElPopconfirm, ElSelect } from 'element-plus'
+import { ElAlert, ElButton, ElCheckbox, ElCheckboxGroup, ElConfigProvider, ElDatePicker, ElEmpty, ElForm, ElFormItem, ElInput, ElOption, ElPopconfirm, ElSelect, ElTimePicker } from 'element-plus'
+import zhTw from 'element-plus/es/locale/lang/zh-tw'
 import 'element-plus/es/components/alert/style/css'
 import 'element-plus/es/components/button/style/css'
+import 'element-plus/es/components/checkbox/style/css'
+import 'element-plus/es/components/date-picker/style/css'
 import 'element-plus/es/components/empty/style/css'
+import 'element-plus/es/components/form/style/css'
+import 'element-plus/es/components/form-item/style/css'
+import 'element-plus/es/components/input/style/css'
 import 'element-plus/es/components/popconfirm/style/css'
 import 'element-plus/es/components/select/style/css'
+import 'element-plus/es/components/time-picker/style/css'
 import { remindersPage } from '../shared/pages.ts'
 import { nextReminderAt, pushSubscriptionId, weekdays, type Frequency, type Reminder, type ReminderInput } from '../shared/reminders.ts'
 import { ApiError, request } from './request'
@@ -14,8 +21,9 @@ const remindersPath = '/api/reminders'
 const subscriptionsPath = '/api/push-subscriptions'
 const frequencyLabels: Record<Frequency, string> = { once: '指定日期', daily: '每天', weekly: '每週' }
 type ReminderDraft = Omit<ReminderInput, 'audience'> & { recipients: string[] }
-const taipei = new Intl.DateTimeFormat('zh-TW', {
-  timeZone: 'Asia/Taipei', dateStyle: 'medium', timeStyle: 'short',
+const taipeiDate = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', dateStyle: 'long' })
+const taipeiTime = new Intl.DateTimeFormat('zh-TW', {
+  timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 })
 
 function emptyReminder(recipient = ''): ReminderDraft {
@@ -27,7 +35,7 @@ const editDraft = ref<{ id: string; input: ReminderDraft }>()
 const input = computed(() => editDraft.value?.input ?? newDraft.value)
 const accounts = ref<string[]>([])
 const currentUsername = ref('')
-const messageField = ref<HTMLInputElement>()
+const messageField = ref<InstanceType<typeof ElInput>>()
 const heading = ref<HTMLElement>()
 const records = ref<Reminder[]>([])
 const loading = ref(false)
@@ -44,7 +52,7 @@ const currentDevice = ref<string>()
 const browserSupportsPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
 const canSave = computed(() => {
   const { message, recipients, time, frequency, date, days } = input.value
-  return !busy.value && recipients.length > 0 && !!message.trim() && !!time &&
+  return !busy.value && recipients.length > 0 && !!message.trim() && time.length === 5 &&
     (frequency !== 'once' || !!date) && (frequency !== 'weekly' || days.length > 0)
 })
 const orderedRecords = computed(() => [...records.value].sort((first, second) =>
@@ -204,10 +212,14 @@ async function remove(id: string) {
   }
 }
 
+function formatReminderTime(value: number) {
+  return taipeiDate.format(value) + ' ' + taipeiTime.format(value)
+}
+
 function scheduleLabel(reminder: Reminder) {
   if (reminder.frequency === 'once') {
     const scheduledAt = nextReminderAt(reminder, Number.NEGATIVE_INFINITY)
-    return scheduledAt === null ? reminder.time : taipei.format(scheduledAt)
+    return scheduledAt === null ? reminder.time : formatReminderTime(scheduledAt)
   }
   if (reminder.frequency === 'daily') return '每天 ' + reminder.time
   return '每週' + reminder.days.map((day) => weekdays[day]).join('、') + ' ' + reminder.time
@@ -222,47 +234,59 @@ function scheduleLabel(reminder: Reminder) {
 
     <ElAlert v-if="error" :title="error" type="error" :closable="false" />
 
-    <form class="panel panel-form" @submit.prevent="save">
+    <ElForm class="panel panel-form reminders-form" label-position="top" :disabled="busy" @submit.prevent="save">
       <h2>{{ editDraft ? '編輯提醒' : '新增提醒' }}</h2>
-      <label class="form-field">
-        提醒內容
-        <input ref="messageField" v-model="input.message" maxlength="200" required :disabled="busy">
-      </label>
-      <div class="recipient-field">
-        <label class="form-field" for="reminder-recipients">提醒對象</label>
+      <ElFormItem label="提醒內容" for="reminder-message">
+        <ElInput id="reminder-message" ref="messageField" v-model="input.message" maxlength="200" />
+      </ElFormItem>
+      <ElFormItem label="提醒對象" for="reminder-recipients">
         <ElSelect
           id="reminder-recipients"
           v-model="input.recipients"
           multiple
           placeholder="選擇提醒對象"
-          :disabled="busy"
           :teleported="false"
         >
           <ElOption v-for="account in accounts" :key="account" :label="account" :value="account" />
         </ElSelect>
-      </div>
-      <div class="schedule-fields">
-        <label class="form-field">
-          頻率
-          <select v-model="input.frequency" :disabled="busy">
-            <option v-for="(label, value) in frequencyLabels" :key="value" :value="value">{{ label }}</option>
-          </select>
-        </label>
-        <label v-if="input.frequency === 'once'" class="form-field">
-          提醒日期
-          <input v-model="input.date" type="date" required :disabled="busy">
-        </label>
-        <label class="form-field">
-          提醒時間（台灣）
-          <input v-model="input.time" type="time" required :disabled="busy">
-        </label>
-      </div>
-      <fieldset v-if="input.frequency === 'weekly'" class="checkbox-fields" :disabled="busy">
-        <legend>星期</legend>
-        <label v-for="(day, index) in weekdays" :key="day">
-          <input v-model="input.days" type="checkbox" :value="index"> 星期{{ day }}
-        </label>
-      </fieldset>
+      </ElFormItem>
+      <ElConfigProvider :locale="zhTw">
+        <div class="schedule-fields">
+          <ElFormItem label="頻率" for="reminder-frequency">
+            <ElSelect id="reminder-frequency" v-model="input.frequency" :teleported="false">
+              <ElOption v-for="(label, value) in frequencyLabels" :key="value" :label="label" :value="value" />
+            </ElSelect>
+          </ElFormItem>
+          <ElFormItem v-if="input.frequency === 'once'" label="提醒日期" for="reminder-date">
+            <ElDatePicker
+              id="reminder-date"
+              v-model="input.date"
+              type="date"
+              format="YYYY/MM/DD"
+              value-format="YYYY-MM-DD"
+              placeholder="選擇日期"
+              :clearable="false"
+              :editable="false"
+            />
+          </ElFormItem>
+          <ElFormItem label="提醒時間" for="reminder-time">
+            <ElTimePicker
+              id="reminder-time"
+              v-model="input.time"
+              format="HH:mm"
+              value-format="HH:mm"
+              placeholder="選擇時間"
+              :clearable="false"
+              :editable="false"
+            />
+          </ElFormItem>
+        </div>
+      </ElConfigProvider>
+      <ElFormItem v-if="input.frequency === 'weekly'" label="星期">
+        <ElCheckboxGroup v-model="input.days" class="weekday-options">
+          <ElCheckbox v-for="(day, index) in weekdays" :key="day" :value="index">星期{{ day }}</ElCheckbox>
+        </ElCheckboxGroup>
+      </ElFormItem>
       <div class="actions">
         <ElButton
           type="primary"
@@ -272,7 +296,7 @@ function scheduleLabel(reminder: Reminder) {
         >{{ editDraft ? '儲存' : '新增' }}</ElButton>
         <ElButton v-if="editDraft" :disabled="busy" @click="closeEdit">取消</ElButton>
       </div>
-    </form>
+    </ElForm>
 
     <section aria-labelledby="reminder-list" :aria-busy="busy">
       <div class="page-header management-section-heading">
@@ -297,7 +321,7 @@ function scheduleLabel(reminder: Reminder) {
             <td class="reminder-schedule" role="cell">
               <p>{{ scheduleLabel(reminder) }}</p>
               <p>提醒對象 {{ reminder.recipient ?? accounts.join('、') }}</p>
-              <p v-if="reminder.nextAt !== null && reminder.frequency !== 'once'">下次提醒 {{ taipei.format(reminder.nextAt) }}</p>
+              <p v-if="reminder.nextAt !== null && reminder.frequency !== 'once'">下次提醒 {{ formatReminderTime(reminder.nextAt) }}</p>
             </td>
             <td role="cell">
               <div class="actions record-actions">
@@ -340,25 +364,14 @@ function scheduleLabel(reminder: Reminder) {
 <style scoped>
 .push-settings { margin-block-start: 1rem; }
 .push-settings p, .push-settings .el-alert, .reminder-schedule p { margin: 0; }
-.recipient-field { display: grid; gap: .375rem; }
-.recipient-field :deep(.el-select__wrapper) {
-  min-height: var(--control-height);
-  padding-inline: 1rem .6rem;
-  font-size: 1rem;
+.reminders-form, .schedule-fields { grid-template-columns: minmax(0, 1fr); }
+.reminders-form :deep(.el-form-item), .reminders-form :deep(.el-form-item__content) { min-width: 0; }
+.schedule-fields { display: grid; gap: .75rem; }
+@media (min-width: 52rem) {
+  .schedule-fields { grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); }
 }
-.recipient-field :deep(.el-select__tags-text) { font-size: 1rem; }
-.recipient-field :deep(.el-select-dropdown__item) {
-  height: var(--control-height);
-  line-height: var(--control-height);
-  padding-inline-start: 1rem;
-  font-size: 1rem;
-}
-.schedule-fields { display: flex; flex-wrap: wrap; gap: .75rem; }
-.schedule-fields label { flex: 1 1 8rem; }
-.checkbox-fields { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: 0; min-inline-size: 0; border: 1px solid var(--panel-border); border-radius: var(--el-border-radius-base); }
-.checkbox-fields legend { font-size: .875rem; }
-.checkbox-fields label { display: flex; align-items: center; gap: .25rem; min-height: 2.25rem; overflow-wrap: anywhere; }
-.checkbox-fields input { accent-color: var(--el-color-primary); }
+.weekday-options { display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
+.weekday-options :deep(.el-checkbox) { margin-inline-end: 0; min-height: var(--control-height); }
 .reminders-table th:last-child { width: 10rem; }
 .reminder-message { white-space: pre-wrap; }
 .reminder-schedule p + p { margin-block-start: .25rem; font-size: .875rem; }
