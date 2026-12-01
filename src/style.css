@@ -182,6 +182,15 @@ body { margin: 0; }
   background: white;
 }
 
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) {
+    .app-header {
+      /* The Home Screen status bar blur can extend below the safe area. */
+      padding-top: calc(env(safe-area-inset-top, 0px) + 16px);
+    }
+  }
+}
+
 .app-header a {
   display: inline-flex;
   align-items: center;
