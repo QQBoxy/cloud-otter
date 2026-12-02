@@ -207,6 +207,7 @@ body { margin: 0; }
 }
 
 .app-content { min-width: 0; }
+.app-content[tabindex="-1"]:focus { outline: none; }
 .app-content h1 { margin: 0 0 1rem; }
 
 .app-navigation {
