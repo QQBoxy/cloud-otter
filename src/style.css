@@ -186,7 +186,7 @@ body { margin: 0; }
   @media (display-mode: standalone) {
     .app-header {
       /* The Home Screen status bar blur can extend below the safe area. */
-      padding-top: calc(env(safe-area-inset-top, 0px) + 16px);
+      padding-top: calc(env(safe-area-inset-top, 0px) + 24px);
     }
   }
 }
