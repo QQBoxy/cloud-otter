@@ -1,10 +1,24 @@
 import assert from 'node:assert/strict'
 import { createECDH, randomBytes } from 'node:crypto'
 import test from 'node:test'
+import { taipeiDate } from '../shared/ledger.ts'
+import { familyMenuPage, features, navigation } from '../shared/pages.ts'
 import { nextReminderAt } from '../shared/reminders.ts'
+import { familyMenuDay } from '../src/family-menu.ts'
 import { announcementText, orderInput } from '../worker/announcement-input.ts'
 import { hashPassword, verifyPassword } from '../worker/password.ts'
 import { deliverPush } from '../worker/push.ts'
+
+test('family menu stays in the feature list and keeps the original Taipei rotation', () => {
+  assert.ok(features.some(({ path }) => path === familyMenuPage.path))
+  assert.ok(navigation.every(({ path }) => String(path) !== familyMenuPage.path))
+  const beforeMidnight = taipeiDate(new Date('2026-10-26T15:59:59Z'))
+  const afterMidnight = taipeiDate(new Date('2026-10-26T16:00:00Z'))
+  assert.deepEqual([0, 1, 2, 3].map((offset) => familyMenuDay(beforeMidnight, offset).member), [0, 1, 2, 0])
+  assert.equal(familyMenuDay(afterMidnight).member, 1)
+  assert.equal(familyMenuDay('2026-10-25').member, 2)
+  assert.equal(familyMenuDay('2026-12-31', 1).time, Date.UTC(2027, 0, 1))
+})
 
 test('announcements preserve internal line breaks and reject invalid input', () => {
   assert.equal(announcementText('  第一行\n第二行  '), '第一行\n第二行')
