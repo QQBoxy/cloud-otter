@@ -9,6 +9,7 @@ import test from 'node:test'
 import { promisify } from 'node:util'
 import { unstable_startWorker } from 'wrangler'
 import type { TransactionPage, YearSummary } from '../shared/ledger.ts'
+import { familyMenuPage } from '../shared/pages.ts'
 import { pushSubscriptionId, type Reminder } from '../shared/reminders.ts'
 import '../scripts/dev-env.ts'
 import { MAX_ANNOUNCEMENTS } from '../worker/announcement-input.ts'
@@ -152,6 +153,7 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.equal(home.headers.get('location'), '/login')
   assert.equal((await status('/announcements', 302)).headers.get('location'), '/login')
   assert.equal((await status('/menu', 302)).headers.get('location'), '/login')
+  assert.equal((await status(familyMenuPage.path, 302)).headers.get('location'), '/login')
   assert.equal((await status('/ledger', 302)).headers.get('location'), '/login')
   assert.equal((await status('/transaction', 302)).headers.get('location'), '/login')
   assert.equal((await status('/transaction/total', 302)).headers.get('location'), '/login')
@@ -230,6 +232,7 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.match(await (await status('/', 200, first)).text(), favicon)
   assert.match(await (await status('/announcements', 200, second)).text(), favicon)
   assert.match(await (await status('/menu', 200, second)).text(), favicon)
+  assert.match(await (await status(familyMenuPage.path, 200, second)).text(), favicon)
   assert.equal((await status('/ledger?month=2026-11', 308, second)).headers.get('location'), '/transaction?month=2026-11')
   assert.match(await (await status('/transaction', 200, second)).text(), favicon)
   assert.match(await (await status('/transaction/total', 200, second)).text(), favicon)
