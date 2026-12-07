@@ -28,7 +28,7 @@
     "@cloudflare/workers-types": "^5.20261128.1",
     "@types/node": "^26.6.6",
     "@types/web-push": "^3.6.4",
-    "@vitejs/plugin-vue": "^6.0.10",
+    "@vitejs/plugin-vue": "^6.1.1",
     "eslint": "^10.14.0",
     "eslint-plugin-vue": "^10.13.0",
     "typescript": "^5.9.3",
