@@ -3,7 +3,7 @@ import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
 import { testLight } from '../shared/test-light.ts'
 import { virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
-import { pressVacuumButton, readTestLight, readVacuum, writeTestLight } from './devices.ts'
+import { pressVacuumButton, readTestLight, writeTestLight } from './devices.ts'
 import { googleBearerHash, googleConfig } from './google-oauth.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
 import { googleAccessTable, googleLinkTable } from './schema.ts'
@@ -21,15 +21,16 @@ function targets(value: unknown): value is { id: string }[] {
 
 const deviceError = (errorCode: string) => ({ status: 'ERROR', errorCode })
 const success = (on: boolean) => ({ on, online: true })
+const vacuumIdleState = { online: true, isRunning: false, isDocked: false }
 
-function vacuumButton(steps: Record<string, unknown>[]): VacuumButton | null {
+function vacuumCommand(steps: Record<string, unknown>[]): VacuumButton | 'stop' | null {
   const [step] = steps
   if (steps.length !== 1 || !step) return null
   const { command, params } = step
   if (command === 'action.devices.commands.Dock' &&
     (params === undefined || (object(params) && Object.keys(params).length === 0))) return 'dock'
   if (command === 'action.devices.commands.StartStop' && object(params) &&
-    params.start === true && Object.keys(params).length === 1) return 'start'
+    typeof params.start === 'boolean' && Object.keys(params).length === 1) return params.start ? 'start' : 'stop'
   return null
 }
 
@@ -78,16 +79,10 @@ googleHome.post('/fulfillment', async (c) => {
     case 'action.devices.QUERY': {
       if (!object(input.payload) || !targets(input.payload.devices)) return badRequest()
       const ids = new Set(input.payload.devices.map(({ id }) => id))
-      const [light, vacuum] = await Promise.all([
-        ids.has(testLight.id) ? readTestLight(c.env.DB).catch(() => null) : null,
-        ids.has(virtualVacuum.id) ? readVacuum(c.env.DB).catch(() => null) : null,
-      ])
+      const light = ids.has(testLight.id) ? await readTestLight(c.env.DB).catch(() => null) : null
       const readings = new Map<string, object>([
         [testLight.id, light ? { status: 'SUCCESS', ...success(light.on) } : deviceError('hardError')],
-        // Only the virtual cleaning state is available. A dock request does not confirm arrival.
-        [virtualVacuum.id, vacuum ? {
-          status: 'SUCCESS', online: true, isRunning: vacuum.lastButton === 'start', isDocked: false,
-        } : deviceError('hardError')],
+        [virtualVacuum.id, { status: 'SUCCESS', ...vacuumIdleState }],
       ])
       return respond({
         devices: Object.fromEntries([...ids].map((id) => [
@@ -110,13 +105,14 @@ googleHome.post('/fulfillment', async (c) => {
       for (const [id, steps] of executions) {
         const ids = [id]
         if (id === virtualVacuum.id) {
-          const button = vacuumButton(steps)
-          if (!button) {
+          const command = vacuumCommand(steps)
+          if (!command) {
             commands.push({ ids, ...deviceError('functionNotSupported') })
             continue
           }
-          const recorded = await pressVacuumButton(c.env.DB, requestId, button, hash).catch(() => false)
-          commands.push(recorded ? { ids, status: 'SUCCESS', states: { online: true } } : { ids, ...deviceError('hardError') })
+          // The virtual buttons are momentary. Stop acknowledges idle without pressing either button.
+          const completed = command === 'stop' || await pressVacuumButton(c.env.DB, requestId, command, hash).catch(() => false)
+          commands.push(completed ? { ids, status: 'SUCCESS', states: vacuumIdleState } : { ids, ...deviceError('hardError') })
           continue
         }
         if (id !== testLight.id) {

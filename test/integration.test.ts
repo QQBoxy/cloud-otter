@@ -391,7 +391,7 @@ test('Worker protects assets and two administrators share announcements and expe
       const response = await fulfill('QUERY', { devices: [vacuum] })
       assert.equal(response.status, 200)
       assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { devices: {
-        [vacuum.id]: { online: true, status: 'SUCCESS', isRunning: lastButton === 'start', isDocked: false },
+        [vacuum.id]: { online: true, status: 'SUCCESS', isRunning: false, isDocked: false },
       } } })
     }
     const startCleaning = { command: 'action.devices.commands.StartStop', params: { start: true } }
@@ -402,16 +402,17 @@ test('Worker protects assets and two administrators share announcements and expe
     const vacuumResult = async (requestId: string, response: Response, supported = true) => {
       assert.equal(response.status, 200)
       assert.deepEqual(await response.json(), { requestId, payload: { commands: [supported
-        ? { ids: [vacuum.id], status: 'SUCCESS', states: { online: true } }
+        ? { ids: [vacuum.id], status: 'SUCCESS', states: { online: true, isRunning: false, isDocked: false } }
         : { ids: [vacuum.id], status: 'ERROR', errorCode: 'functionNotSupported' },
       ] } })
     }
     await vacuumState(null)
     await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
     await vacuumState('start')
-    await vacuumResult('unsupported-stop', await executeVacuum('unsupported-stop', {
+    await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', {
       ...startCleaning, params: { start: false },
-    }), false)
+    }))
+    await vacuumState('start')
     await vacuumResult('conflicting-buttons', await executeVacuum('conflicting-buttons', returnToDock, startCleaning), false)
     await vacuumState('start')
     await vacuumResult('dock-vacuum', await executeVacuum('dock-vacuum', returnToDock))
