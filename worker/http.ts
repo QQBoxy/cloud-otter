@@ -14,6 +14,10 @@ export type WorkerEnv = {
     ADMIN_2_USERNAME: string
     ADMIN_2_PASSWORD_HASH: string
     SESSION_KEY: string
+    GOOGLE_HOME_PROJECT_ID?: string
+    GOOGLE_HOME_CLIENT_ID?: string
+    GOOGLE_HOME_CLIENT_SECRET?: string
+    GOOGLE_HOME_TEST_USERNAME?: string
     VAPID_PUBLIC_KEY?: string
     VAPID_PRIVATE_KEY?: string
     VAPID_SUBJECT?: string

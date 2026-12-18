@@ -1,4 +1,5 @@
 import { createMiddleware } from 'hono/factory'
+import { googleAuthorizePath } from '../shared/google-authorization.ts'
 import { legacyLedgerPath, pages } from '../shared/pages.ts'
 import type { WorkerEnv } from './http.ts'
 import { authenticate, unauthorized } from './sessions.ts'
@@ -16,6 +17,8 @@ export const requireSession = createMiddleware<WorkerEnv>(async (c, next) => {
   const method = c.req.method
   const path = url.pathname
 
+  if (method === 'POST' && (path === '/oauth/token' || path === '/fulfillment')) return next()
+
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && c.req.header('Origin') !== url.origin) {
     return c.json({ error: '請求來源不符。' }, 403)
   }
@@ -28,6 +31,9 @@ export const requireSession = createMiddleware<WorkerEnv>(async (c, next) => {
   ) {
     return next()
   }
+
+  // Authorization GET validates its OAuth parameters before starting the normal login flow.
+  if (method === 'GET' && path === googleAuthorizePath) return next()
 
   if (await authenticate(c)) return next()
 

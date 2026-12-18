@@ -2,9 +2,10 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ElButton } from 'element-plus'
 import 'element-plus/es/components/button/style/css'
-import { board, familyMenuPage, features, menu, navigation, pages, remindersPage, transactionPage, transactionTotalPage } from '../shared/pages.ts'
+import { board, devicesPage, familyMenuPage, features, menu, navigation, pages, remindersPage, transactionPage, transactionTotalPage } from '../shared/pages.ts'
 import AnnouncementsPage from './AnnouncementsPage.vue'
 import BoardPage from './BoardPage.vue'
+import DevicesPage from './DevicesPage.vue'
 import FamilyMenuPage from './FamilyMenuPage.vue'
 import LedgerPage from './LedgerPage.vue'
 import RemindersPage from './RemindersPage.vue'
@@ -14,7 +15,7 @@ const route = shallowRef(new URL(window.location.href))
 const current = computed(() => pages.find(({ path }) => path === route.value.pathname) ?? board)
 const activePage = computed(() => {
   if (current.value.path === transactionTotalPage.path) return transactionPage
-  if (current.value.path === familyMenuPage.path) return menu
+  if (current.value.path === familyMenuPage.path || current.value.path === devicesPage.path) return menu
   return current.value
 })
 const content = ref<HTMLElement | null>(null)
@@ -98,6 +99,7 @@ watch(current, async (page, _previousPage, onCleanup) => {
       <AnnouncementsPage v-else-if="current.path === '/announcements'" />
       <LedgerPage v-else-if="activePage.path === transactionPage.path" :route="route" @navigate="navigate" />
       <RemindersPage v-else-if="current.path === remindersPage.path" />
+      <DevicesPage v-else-if="current.path === devicesPage.path" />
       <FamilyMenuPage v-else-if="current.path === familyMenuPage.path" />
       <main v-else class="page">
         <h1>功能表</h1>
