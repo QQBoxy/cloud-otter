@@ -1,12 +1,23 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { testLight } from '../shared/test-light.ts'
+import { isVacuumButton, virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
 
 const on = ref<boolean>()
+const lastButton = ref<VacuumButton | null>()
 const error = ref('')
 const status = computed(() => error.value || (
   on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈'
 ))
+const vacuumStatus = computed(() => {
+  if (error.value) return error.value
+  switch (lastButton.value) {
+    case 'start': return '已按下「開始掃地」'
+    case 'dock': return '已按下「開始回充」'
+    case null: return '等待指令'
+    default: return '讀取中…'
+  }
+})
 let timer: number | undefined
 let pending: AbortController | undefined
 let mounted = false
@@ -16,19 +27,26 @@ async function refresh() {
   const controller = new AbortController()
   pending = controller
   try {
-    const response = await fetch(testLight.path, { cache: 'no-store', signal: controller.signal })
-    if (!response.ok) throw new Error('Unable to read test light')
-    const light: unknown = await response.json()
-    if (!light || typeof light !== 'object' || !('id' in light) || light.id !== testLight.id ||
-      !('on' in light) || typeof light.on !== 'boolean') throw new Error('Invalid test light state')
+    const response = await fetch('/api/devices', { cache: 'no-store', signal: controller.signal })
+    if (!response.ok) throw new Error('Unable to read devices')
+    const data = await response.json() as {
+      light?: { id?: unknown; on?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
+    } | null
+    const button = data?.vacuum?.lastButton
+    if (data?.light?.id !== testLight.id || typeof data.light.on !== 'boolean' ||
+      data.vacuum?.id !== virtualVacuum.id || (button !== null && !isVacuumButton(button))) {
+      throw new Error('Invalid device state')
+    }
     if (!controller.signal.aborted) {
-      on.value = light.on
+      on.value = data.light.on
+      lastButton.value = button
       error.value = ''
     }
   } catch {
     if (!controller.signal.aborted) {
       on.value = undefined
-      error.value = '無法讀取測試燈狀態。'
+      lastButton.value = undefined
+      error.value = '無法讀取裝置狀態。'
     }
   } finally {
     pending = undefined
@@ -72,6 +90,13 @@ onUnmounted(() => {
         <p role="status">{{ status }}</p>
       </div>
     </section>
+    <section class="device" aria-labelledby="vacuum-heading">
+      <span class="vacuum" aria-hidden="true"></span>
+      <div>
+        <h2 id="vacuum-heading">虛擬{{ virtualVacuum.name }}</h2>
+        <p role="status">{{ vacuumStatus }}</p>
+      </div>
+    </section>
   </main>
 </template>
 
@@ -88,6 +113,10 @@ onUnmounted(() => {
 .device h2,
 .device p {
   margin: 0;
+}
+
+.device + .device {
+  margin-top: 1rem;
 }
 
 .device p {
@@ -119,5 +148,24 @@ onUnmounted(() => {
   background: #ffd76b;
   border-color: #b77513;
   box-shadow: 0 0 0.7rem #ffd76b;
+}
+
+.vacuum {
+  box-sizing: border-box;
+  width: 2.25rem;
+  height: 2.25rem;
+  flex: 0 0 auto;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+.vacuum::after {
+  display: block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin: 0.375rem auto;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  content: '';
 }
 </style>

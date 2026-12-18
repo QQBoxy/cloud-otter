@@ -1,5 +1,6 @@
 import { index, integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core'
 import { frequencies, reminderAudiences } from '../shared/reminders.ts'
+import { vacuumButtons } from '../shared/virtual-vacuum.ts'
 
 export const sessionTable = sqliteTable('sessions', {
   tokenHash: text('token_hash').primaryKey(),
@@ -58,6 +59,12 @@ export const pushSubscriptionTable = sqliteTable('push_subscriptions', {
 export const testLightTable = sqliteTable('test_light', {
   id: text().notNull().primaryKey(),
   on: integer('is_on', { mode: 'boolean' }).notNull(),
+})
+
+export const vacuumButtonTable = sqliteTable('vacuum_button_presses', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  requestId: text('request_id').notNull().unique(),
+  button: text({ enum: vacuumButtons }).notNull(),
 })
 
 export const googleLinkTable = sqliteTable('google_links', {
