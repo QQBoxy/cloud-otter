@@ -253,7 +253,7 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.match(await (await status('/transaction/total', 200, second)).text(), favicon)
   assert.equal((await status('/api/sessions/current', 200, second).then((r) => r.json()) as { username: string }).username, 'test-two')
 
-  await t.test('Google Home links a single virtual light and controls its shared D1 state', async () => {
+  await t.test('Google Home links virtual devices and controls their shared D1 state', async () => {
     const callback = 'https://oauth-redirect.googleusercontent.com/r/otter-test'
     const state = ' google+state&"<🙂\r\n'
     const authorize = '/oauth/authorize'
@@ -330,12 +330,13 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.ok(credentials.access_token && credentials.refresh_token)
 
     const light = { id: 'test-light' }
+    const vacuum = { id: 'virtual-vacuum' }
     const unknown = { id: '__proto__' }
-    const fulfill = (intent: string, payload?: object, token: string | null = credentials.access_token) =>
+    const fulfill = (intent: string, payload?: object, token: string | null = credentials.access_token, requestId = 'google-request') =>
       fetch(origin + '/fulfillment', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
-        body: JSON.stringify({ requestId: 'google-request', inputs: [{ intent: 'action.devices.' + intent, payload }] }),
+        body: JSON.stringify({ requestId, inputs: [{ intent: 'action.devices.' + intent, payload }] }),
       })
     assert.equal((await fulfill('SYNC', undefined, null)).status, 401)
     assert.equal((await fulfill('SYNC', undefined, '00'.repeat(32))).status, 401)
@@ -345,6 +346,10 @@ test('Worker protects assets and two administrators share announcements and expe
       requestId: 'google-request', payload: { agentUserId: 'cloud-otter-admin-1', devices: [{
         id: light.id, name: { name: '測試燈' }, type: 'action.devices.types.LIGHT',
         traits: ['action.devices.traits.OnOff'], willReportState: false,
+      }, {
+        id: vacuum.id, name: { name: '掃地機' }, type: 'action.devices.types.VACUUM',
+        traits: ['action.devices.traits.StartStop', 'action.devices.traits.Dock'],
+        attributes: { pausable: false }, willReportState: false,
       }] },
     })
 
@@ -377,6 +382,43 @@ test('Worker protects assets and two administrators share announcements and expe
       const data = await response.json() as { payload: { commands: object[] } }
       assert.deepEqual(data.payload.commands[0], { ids: [light.id], status: 'ERROR', errorCode })
     }
+
+    await status('/api/devices', 401)
+    const vacuumState = async (lastButton: 'start' | 'dock' | null) => {
+      const app = await status('/api/devices', 200, second)
+      assert.equal(app.headers.get('cache-control'), 'no-store')
+      assert.deepEqual(await app.json(), { light: { id: light.id, on: false }, vacuum: { ...vacuum, lastButton } })
+      const response = await fulfill('QUERY', { devices: [vacuum] })
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { devices: {
+        [vacuum.id]: { online: true, status: 'SUCCESS', isRunning: lastButton === 'start', isDocked: false },
+      } } })
+    }
+    const startCleaning = { command: 'action.devices.commands.StartStop', params: { start: true } }
+    const returnToDock = { command: 'action.devices.commands.Dock' }
+    const executeVacuum = (requestId: string, ...steps: object[]) => fulfill('EXECUTE', {
+      commands: [{ devices: [vacuum], execution: steps }],
+    }, credentials.access_token, requestId)
+    const vacuumResult = async (requestId: string, response: Response, supported = true) => {
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { requestId, payload: { commands: [supported
+        ? { ids: [vacuum.id], status: 'SUCCESS', states: { online: true } }
+        : { ids: [vacuum.id], status: 'ERROR', errorCode: 'functionNotSupported' },
+      ] } })
+    }
+    await vacuumState(null)
+    await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
+    await vacuumState('start')
+    await vacuumResult('unsupported-stop', await executeVacuum('unsupported-stop', {
+      ...startCleaning, params: { start: false },
+    }), false)
+    await vacuumResult('conflicting-buttons', await executeVacuum('conflicting-buttons', returnToDock, startCleaning), false)
+    await vacuumState('start')
+    await vacuumResult('dock-vacuum', await executeVacuum('dock-vacuum', returnToDock))
+    await vacuumState('dock')
+    await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
+    await vacuumState('dock')
+
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
     await expectError(await execute('true'), 'functionNotSupported')
     await expectError(await fulfill('EXECUTE', { commands: [
@@ -413,7 +455,7 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.equal(otherSync.status, 200)
     const otherData = await otherSync.json() as { payload: { agentUserId: string; devices: { id: string }[] } }
     assert.equal(otherData.payload.agentUserId, 'cloud-otter-admin-2')
-    assert.deepEqual(otherData.payload.devices.map(({ id }) => id), [light.id])
+    assert.deepEqual(otherData.payload.devices.map(({ id }) => id), [light.id, vacuum.id])
     const otherExecute = await fulfill('EXECUTE', { commands: [{ devices: [light], execution: [onOff(false)] }] }, other)
     assert.equal(otherExecute.status, 200)
     await lamp(false)
