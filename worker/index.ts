@@ -3,6 +3,9 @@ import { bodyLimit } from 'hono/body-limit'
 import { legacyLedgerPath, pages, transactionPage } from '../shared/pages.ts'
 import { requireSession } from './access.ts'
 import { announcements } from './announcements.ts'
+import { devices } from './devices.ts'
+import { googleHome } from './google-home.ts'
+import { googleOAuth } from './google-oauth.ts'
 import type { WorkerEnv } from './http.ts'
 import { pushSubscriptions } from './push.ts'
 import { reminders, sendDueReminders } from './reminders.ts'
@@ -28,7 +31,16 @@ app.use('/api/*', bodyLimit({
   onError: (c) => c.json({ error: '請求內容過大。' }, 413),
 }))
 
-app.get('/login', (c) => asset(c, '/login.html'))
+app.use('/oauth/token', bodyLimit({ maxSize: 8192 }))
+app.use('/fulfillment', bodyLimit({ maxSize: 32768 }))
+app.route('/', devices)
+app.route('/', googleOAuth)
+app.route('/', googleHome)
+
+app.get('/login', (c) => {
+  c.header('Referrer-Policy', 'no-referrer')
+  return asset(c, '/login.html')
+})
 app.get('/login-assets/:file', (c) => c.env.ASSETS.fetch(c.req.raw))
 app.get('/api/health', (c) => c.json({ ok: true }))
 

@@ -54,3 +54,24 @@ export const pushSubscriptionTable = sqliteTable('push_subscriptions', {
   p256dh: text().notNull(),
   auth: text().notNull(),
 }, (table) => [index('push_subscriptions_owner').on(table.username)])
+
+export const testLightTable = sqliteTable('test_light', {
+  id: text().notNull().primaryKey(),
+  on: integer('is_on', { mode: 'boolean' }).notNull(),
+})
+
+export const googleLinkTable = sqliteTable('google_links', {
+  id: text().notNull().primaryKey(),
+  username: text().notNull(),
+  clientId: text('client_id').notNull(),
+  redirectUri: text('redirect_uri').notNull(),
+  codeHash: text('code_hash').unique(),
+  codeExpiresAt: integer('code_expires_at').notNull(),
+  refreshHash: text('refresh_hash').unique(),
+})
+
+export const googleAccessTable = sqliteTable('google_access_tokens', {
+  tokenHash: text('token_hash').notNull().primaryKey(),
+  linkId: text('link_id').notNull().references(() => googleLinkTable.id, { onDelete: 'cascade' }),
+  expiresAt: integer('expires_at').notNull(),
+})

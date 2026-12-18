@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { createECDH, createHmac } from 'node:crypto'
+import { createECDH, createHmac, randomBytes } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -24,6 +24,7 @@ const environment = {
 }
 const testPassword = 'test-only announcement password'
 const sessionKey = 'ab'.repeat(32)
+const googleSecret = randomBytes(32).toString('hex')
 const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
 
 test('The transaction migration preserves old rows, price precision and issued IDs', async () => {
@@ -74,6 +75,9 @@ test('Worker protects assets and two administrators share announcements and expe
     'ADMIN_2_USERNAME=test-two',
     'ADMIN_2_PASSWORD_HASH=' + secondHash,
     'SESSION_KEY=' + sessionKey,
+    'GOOGLE_HOME_PROJECT_ID=otter-test',
+    'GOOGLE_HOME_CLIENT_ID=otter-client',
+    'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
@@ -109,7 +113,18 @@ test('Worker protects assets and two administrators share announcements and expe
     }
     export default {
       ...worker,
-      fetch(request, env, ctx) {
+      async fetch(request, env, ctx) {
+        const path = new URL(request.url).pathname
+        const fixtures = {
+          '/__test/google/expire-codes': 'UPDATE google_links SET code_expires_at = 0',
+          '/__test/google/expire-access': 'UPDATE google_access_tokens SET expires_at = 0',
+          '/__test/google/fail-writes': "CREATE TRIGGER test_light_failure BEFORE UPDATE ON test_light BEGIN SELECT RAISE(ABORT, 'test write failure'); END",
+          '/__test/google/restore-writes': 'DROP TRIGGER test_light_failure',
+        }
+        if (request.method === 'POST' && Object.hasOwn(fixtures, path)) {
+          await env.DB.prepare(fixtures[path]).run()
+          return new Response(null, { status: 204 })
+        }
         if (new URL(request.url).pathname === '/__test/push-counts') return Response.json(pushCounts)
         return worker.fetch(request, env, ctx)
       },
@@ -237,6 +252,173 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.match(await (await status('/transaction', 200, second)).text(), favicon)
   assert.match(await (await status('/transaction/total', 200, second)).text(), favicon)
   assert.equal((await status('/api/sessions/current', 200, second).then((r) => r.json()) as { username: string }).username, 'test-two')
+
+  await t.test('Google Home links a single virtual light and controls its shared D1 state', async () => {
+    const callback = 'https://oauth-redirect.googleusercontent.com/r/otter-test'
+    const state = ' google+state&"<🙂\r\n'
+    const authorize = '/oauth/authorize'
+    const fields = new URLSearchParams({
+      client_id: 'otter-client', response_type: 'code', redirect_uri: callback, state,
+    })
+    const consent = authorize + '?' + fields
+    const invalid = (name: string, value: string) =>
+      authorize + '?' + new URLSearchParams({ ...Object.fromEntries(fields), [name]: value })
+
+    assert.equal((await status('/devices', 302)).headers.get('location'), '/login')
+    await status('/api/devices/test-light', 401)
+    await status('/devices', 200, first)
+    const lamp = async (on: boolean) => {
+      const response = await status('/api/devices/test-light', 200, first)
+      assert.equal(response.headers.get('cache-control'), 'no-store')
+      assert.deepEqual(await response.json(), { id: 'test-light', on })
+    }
+    await lamp(false)
+
+    const loginRedirect = (await status(consent, 302)).headers.get('location')
+    assert.ok(loginRedirect)
+    const resume = new URL(loginRedirect, origin)
+    assert.equal(resume.pathname, '/login')
+    assert.equal(resume.searchParams.get('google_home'), fields.toString())
+    await status(invalid('client_id', 'other'), 400)
+    await status(invalid('redirect_uri', callback + '/another'), 400)
+    await status(invalid('redirect_uri', 'https://example.invalid/return'), 400)
+    await status(invalid('state', ''), 400)
+    await status(consent + '&state=duplicate', 400)
+    await status(invalid('response_type', 'token'), 400)
+    const confirmation = await status(consent, 200, first)
+    assert.equal(confirmation.headers.get('referrer-policy'), 'strict-origin')
+    assert.match(await confirmation.text(), /同意連結/)
+    assert.equal((await request(consent, 'POST')).status, 401)
+    assert.equal((await request(consent, 'POST', first, undefined, 'https://example.invalid')).status, 403)
+    const code = async (cookie = first) => {
+      const response = await request(consent, 'POST', cookie)
+      assert.equal(response.status, 303)
+      assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
+      const redirect = new URL(response.headers.get('location') ?? '')
+      assert.equal(redirect.origin + redirect.pathname, callback)
+      assert.equal(redirect.searchParams.get('state'), state)
+      const value = redirect.searchParams.get('code')
+      assert.ok(value)
+      return value
+    }
+    const exchange = (values: Record<string, string>) => fetch(origin + '/oauth/token', {
+      method: 'POST',
+      body: new URLSearchParams({ client_id: 'otter-client', client_secret: googleSecret, ...values }),
+    })
+    const redeem = (codeValue: string, overrides: Record<string, string> = {}) =>
+      exchange({ grant_type: 'authorization_code', code: codeValue, redirect_uri: callback, ...overrides })
+    const refresh = (refreshToken: string) => exchange({ grant_type: 'refresh_token', refresh_token: refreshToken })
+    const fixture = async (operation: string) => {
+      assert.equal((await request('/__test/google/' + operation, 'POST')).status, 204)
+    }
+    const oldCode = await code()
+    await fixture('expire-codes')
+    assert.equal((await redeem(oldCode)).status, 400)
+    const liveCode = await code()
+    assert.equal((await redeem(liveCode, { client_secret: 'wrong-secret' })).status, 400)
+    assert.equal((await redeem(liveCode, { client_id: 'wrong-client' })).status, 400)
+    assert.equal((await redeem(liveCode, {
+      redirect_uri: 'https://oauth-redirect-sandbox.googleusercontent.com/r/otter-test',
+    })).status, 400)
+    const exchanges = await Promise.all([redeem(liveCode), redeem(liveCode)])
+    assert.deepEqual(exchanges.map((r) => r.status).sort(), [200, 400])
+    const credentials = await exchanges.find((r) => r.ok)!.json() as {
+      token_type: string; access_token: string; refresh_token: string; expires_in: number
+    }
+    assert.equal(credentials.token_type, 'Bearer')
+    assert.equal(credentials.expires_in, 3600)
+    assert.ok(credentials.access_token && credentials.refresh_token)
+
+    const light = { id: 'test-light' }
+    const unknown = { id: '__proto__' }
+    const fulfill = (intent: string, payload?: object, token: string | null = credentials.access_token) =>
+      fetch(origin + '/fulfillment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
+        body: JSON.stringify({ requestId: 'google-request', inputs: [{ intent: 'action.devices.' + intent, payload }] }),
+      })
+    assert.equal((await fulfill('SYNC', undefined, null)).status, 401)
+    assert.equal((await fulfill('SYNC', undefined, '00'.repeat(32))).status, 401)
+    const sync = await fulfill('SYNC')
+    assert.equal(sync.status, 200)
+    assert.deepEqual(await sync.json(), {
+      requestId: 'google-request', payload: { agentUserId: 'cloud-otter-admin-1', devices: [{
+        id: light.id, name: { name: '測試燈' }, type: 'action.devices.types.LIGHT',
+        traits: ['action.devices.traits.OnOff'], willReportState: false,
+      }] },
+    })
+
+    const onOff = (on: unknown) => ({ command: 'action.devices.commands.OnOff', params: { on } })
+    const execute = (on: unknown) => fulfill('EXECUTE', { commands: [
+      { devices: [light, unknown], execution: [onOff(on)] },
+      { devices: [{ id: 'another-device' }], execution: [onOff(on)] },
+    ] })
+    const query = async (on: boolean) => {
+      const response = await fulfill('QUERY', { devices: [light, unknown] })
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { devices: {
+        'test-light': { on, online: true, status: 'SUCCESS' },
+        ['__proto__']: { online: false, status: 'ERROR', errorCode: 'deviceNotFound' },
+      } } })
+    }
+    for (const on of [true, true, false]) {
+      const response = await execute(on)
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { commands: [
+        { ids: [light.id], status: 'SUCCESS', states: { on, online: true } },
+        { ids: [unknown.id], status: 'ERROR', errorCode: 'deviceNotFound' },
+        { ids: ['another-device'], status: 'ERROR', errorCode: 'deviceNotFound' },
+      ] } })
+      await query(on)
+      await lamp(on)
+    }
+    const expectError = async (response: Response, errorCode: string) => {
+      assert.equal(response.status, 200)
+      const data = await response.json() as { payload: { commands: object[] } }
+      assert.deepEqual(data.payload.commands[0], { ids: [light.id], status: 'ERROR', errorCode })
+    }
+    assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
+    await expectError(await execute('true'), 'functionNotSupported')
+    await expectError(await fulfill('EXECUTE', { commands: [
+      { devices: [light], execution: [onOff(true), { command: 'unknown', params: {} }] },
+    ] }), 'functionNotSupported')
+    await fixture('fail-writes')
+    try {
+      await expectError(await execute(true), 'hardError')
+      await lamp(false)
+    } finally {
+      await fixture('restore-writes')
+    }
+    assert.equal((await execute(true)).status, 200)
+    await lamp(true)
+
+    await fixture('expire-access')
+    assert.equal((await fulfill('SYNC')).status, 401)
+    const renewed = await refresh(credentials.refresh_token)
+    assert.equal(renewed.status, 200)
+    const { access_token: fresh } = await renewed.json() as { access_token: string }
+    assert.notEqual(fresh, credentials.access_token)
+    assert.equal((await fulfill('SYNC', undefined, fresh)).status, 200)
+
+    // Unlink one Google connection while another remains valid.
+    const independent = await redeem(await code(second))
+    assert.equal(independent.status, 200)
+    const { access_token: other } = await independent.json() as { access_token: string }
+    const disconnect = await fulfill('DISCONNECT', undefined, fresh)
+    assert.equal(disconnect.status, 200)
+    assert.deepEqual(await disconnect.json(), {})
+    assert.equal((await fulfill('SYNC', undefined, fresh)).status, 401)
+    assert.equal((await refresh(credentials.refresh_token)).status, 400)
+    const otherSync = await fulfill('SYNC', undefined, other)
+    assert.equal(otherSync.status, 200)
+    const otherData = await otherSync.json() as { payload: { agentUserId: string; devices: { id: string }[] } }
+    assert.equal(otherData.payload.agentUserId, 'cloud-otter-admin-2')
+    assert.deepEqual(otherData.payload.devices.map(({ id }) => id), [light.id])
+    const otherExecute = await fulfill('EXECUTE', { commands: [{ devices: [light], execution: [onOff(false)] }] }, other)
+    assert.equal(otherExecute.status, 200)
+    await lamp(false)
+    await status('/api/sessions/current', 200, first)
+  })
 
   await t.test('family members share reminder rules and push only to the selected recipients', async () => {
     const path = '/api/reminders'
