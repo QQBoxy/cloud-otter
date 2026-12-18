@@ -29,6 +29,7 @@
   "migrations": [{ "tag": "reminder-schedule-v1", "new_sqlite_classes": ["ReminderSchedule"] }],
   "env": {
     "production": {
+      "vars": { "GOOGLE_HOME_PROJECT_ID": "cloud-otter" },
       "durable_objects": { "bindings": [{ "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" }] },
       "triggers": { "crons": ["* * * * *"] },
       "workers_dev": false,
