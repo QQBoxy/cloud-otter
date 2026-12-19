@@ -1,9 +1,11 @@
-import { and, desc, eq, exists, gt, sql, type SQL } from 'drizzle-orm'
+import { and, desc, eq, gt, sql, type SQL } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
 import { testLight } from '../shared/test-light.ts'
 import { isVacuumButton, virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
+import { publishBroker } from './otter-broker.ts'
+import { roborockConfig } from './roborock.ts'
 import { googleAccessTable, testLightTable, vacuumButtonTable } from './schema.ts'
 
 export const devices = new Hono<WorkerEnv>()
@@ -23,27 +25,39 @@ export function writeTestLight(database: D1Database, on: boolean, authorized?: S
 
 export async function readVacuum(database: D1Database) {
   const latest = await drizzle(database).select({ button: vacuumButtonTable.button }).from(vacuumButtonTable)
-    .where(eq(vacuumButtonTable.deviceId, virtualVacuum.id))
+    .where(and(eq(vacuumButtonTable.deviceId, virtualVacuum.id), eq(vacuumButtonTable.brokerAccepted, true)))
     .orderBy(desc(vacuumButtonTable.id)).limit(1).get()
   return { id: virtualVacuum.id, lastButton: latest?.button ?? null }
 }
 
-export async function pressVacuumButton(database: D1Database, requestId: string, button: VacuumButton, tokenHash: string) {
-  const db = drizzle(database)
-  const pressId = `${virtualVacuum.id}:google:${requestId}`
-  const activeToken = and(eq(googleAccessTable.tokenHash, tokenHash), gt(googleAccessTable.expiresAt, Date.now()))
-  const token = db.select({ linkId: googleAccessTable.linkId }).from(googleAccessTable).where(activeToken)
-  const press = db.insert(vacuumButtonTable).select(db.select({
+export async function pressVacuumButton(
+  env: WorkerEnv['Bindings'], button: VacuumButton, google?: { requestId: string; tokenHash: string },
+) {
+  const config = roborockConfig(env)
+  if (!config) return 'unconfigured'
+  const db = drizzle(env.DB)
+  const requestId = google ? `${virtualVacuum.id}:google:${google.requestId}` : `${virtualVacuum.id}:web:${crypto.randomUUID()}`
+  const deviceId = virtualVacuum.id
+  const press = google ? db.insert(vacuumButtonTable).select(db.select({
     id: sql.param(null).getSQL().as('id'),
-    requestId: sql.param(pressId).getSQL().as('request_id'),
+    requestId: sql.param(requestId).getSQL().as('request_id'),
     button: sql.param(button).getSQL().as('button'),
-    deviceId: sql.param(virtualVacuum.id).getSQL().as('device_id'),
-  }).from(googleAccessTable).where(activeToken)).onConflictDoNothing({ target: vacuumButtonTable.requestId })
-  const recorded = db.select({ id: vacuumButtonTable.id }).from(vacuumButtonTable).where(and(
-    eq(vacuumButtonTable.requestId, pressId), eq(vacuumButtonTable.button, button), exists(token),
-  )).limit(1)
-  const [, rows] = await db.batch([press, recorded])
-  return rows.length > 0
+    deviceId: sql.param(deviceId).getSQL().as('device_id'),
+    brokerAccepted: sql.param(0).getSQL().as('broker_accepted'),
+  }).from(googleAccessTable).where(and(eq(googleAccessTable.tokenHash, google.tokenHash),
+    gt(googleAccessTable.expiresAt, Date.now())))) : db.insert(vacuumButtonTable).values({ requestId, deviceId, button })
+  const claimed = await press.onConflictDoNothing({ target: vacuumButtonTable.requestId })
+    .returning({ id: vacuumButtonTable.id }).get()
+  if (!claimed) {
+    const existing = await db.select({ accepted: vacuumButtonTable.brokerAccepted }).from(vacuumButtonTable)
+      .where(and(eq(vacuumButtonTable.requestId, requestId), eq(vacuumButtonTable.button, button))).get()
+    return existing?.accepted ? 'accepted' : 'unconfirmed'
+  }
+  // A lost acknowledgement is ambiguous. Never publish a duplicate request for a toggle button.
+  const { topic, payload } = config.commands[button]
+  if (!await publishBroker(config.token, topic, payload).catch(() => false)) return 'unconfirmed'
+  await db.update(vacuumButtonTable).set({ brokerAccepted: true }).where(eq(vacuumButtonTable.id, claimed.id)).run()
+  return 'accepted'
 }
 
 devices.get('/api/devices', async (c) => {
@@ -63,7 +77,8 @@ devices.patch(testLight.path, async (c) => {
 devices.post(virtualVacuum.pressesPath, async (c) => {
   const { button } = await jsonObject(c)
   if (!isVacuumButton(button)) return c.json({ error: '請選擇啟停或開始回充。' }, 400)
-  const requestId = `${virtualVacuum.id}:web:${crypto.randomUUID()}`
-  await drizzle(c.env.DB).insert(vacuumButtonTable).values({ requestId, button, deviceId: virtualVacuum.id })
+  const result = await pressVacuumButton(c.env, button)
+  if (result === 'unconfigured') return c.json({ error: '石頭掃地機尚未設定連線。' }, 503)
+  if (result === 'unconfirmed') return c.json({ error: '無法確認 Broker 是否收到指令。' }, 502)
   return c.json({ button }, 201)
 })

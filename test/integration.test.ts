@@ -25,6 +25,11 @@ const environment = {
 const testPassword = 'test-only announcement password'
 const sessionKey = 'ab'.repeat(32)
 const googleSecret = randomBytes(32).toString('hex')
+const brokerToken = 'fixture-broker-not-for-deployment'
+const vacuumCommands = {
+  start: { topic: 'tests/vacuum/buttons', payload: { button: 'start' } },
+  dock: { topic: 'tests/vacuum/buttons', payload: { button: 'dock' } },
+}
 const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
 
 test('The transaction migration preserves old rows, price precision and issued IDs', async () => {
@@ -78,6 +83,8 @@ test('Worker protects assets and two administrators share announcements and expe
     'GOOGLE_HOME_PROJECT_ID=otter-test',
     'GOOGLE_HOME_CLIENT_ID=otter-client',
     'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
+    'BROKER_TOKEN=' + brokerToken,
+    "ROBOROCK_BROKER_COMMANDS='" + JSON.stringify(vacuumCommands) + "'",
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
@@ -101,8 +108,27 @@ test('Worker protects assets and two administrators share announcements and expe
     export { ReminderSchedule } from ${JSON.stringify(resolve('worker/index.ts'))}
     import worker from ${JSON.stringify(resolve('worker/index.ts'))}
     const pushCounts = { first: 0, second: 0 }
+    const brokerPublications = []
+    let rejectBrokerPublication = false
     const fetch = globalThis.fetch.bind(globalThis)
     globalThis.fetch = async (url, init) => {
+      if (url === 'https://broker.qqboxy.com/v1/ws') {
+        const headers = new Headers(init.headers)
+        if (headers.get('Authorization') !== ${JSON.stringify(`Bearer ${brokerToken}`)} ||
+            headers.get('Upgrade') !== 'websocket' || !headers.get('X-Client-ID') || init.redirect !== 'error') {
+          return new Response(null, { status: 401 })
+        }
+        const { 0: client, 1: server } = new WebSocketPair()
+        server.accept()
+        server.addEventListener('message', ({ data }) => {
+          const frame = JSON.parse(data)
+          brokerPublications.push(frame)
+          server.send(JSON.stringify(rejectBrokerPublication
+            ? { type: 'error', error: 'buffer_full' } : { type: 'published', topic: frame.topic }))
+        })
+        server.send(JSON.stringify({ type: 'ready' }))
+        return new Response(null, { status: 101, webSocket: client })
+      }
       const recipient = url === ${JSON.stringify(testPushEndpoint)} ? 'first'
         : url === ${JSON.stringify(testPushEndpoint + '-second')} ? 'second' : null
       if (!recipient) return fetch(url, init)
@@ -127,6 +153,11 @@ test('Worker protects assets and two administrators share announcements and expe
           return new Response(null, { status: 204 })
         }
         if (new URL(request.url).pathname === '/__test/push-counts') return Response.json(pushCounts)
+        if (path === '/__test/broker-publications') return Response.json(brokerPublications)
+        if (path === '/__test/reject-broker-publications' && request.method === 'POST') {
+          rejectBrokerPublication = true
+          return new Response(null, { status: 204 })
+        }
         return worker.fetch(request, env, ctx)
       },
     }
@@ -445,6 +476,13 @@ test('Worker protects assets and two administrators share announcements and expe
     await vacuumState('start')
     await vacuumResult('dock-again', await executeVacuum('dock-again', returnToDock))
     await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', stopCleaning))
+    await vacuumState('dock')
+    assert.deepEqual(await (await request('/__test/broker-publications')).json(), [
+      vacuumCommands.start, vacuumCommands.dock, vacuumCommands.start,
+      vacuumCommands.dock, vacuumCommands.start, vacuumCommands.dock,
+    ])
+    assert.equal((await request('/__test/reject-broker-publications', 'POST')).status, 204)
+    assert.equal((await request(presses, 'POST', first, { button: 'start' })).status, 502)
     await vacuumState('dock')
 
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
