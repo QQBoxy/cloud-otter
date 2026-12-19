@@ -464,7 +464,7 @@ test('Worker protects assets and two administrators share announcements and expe
       } while (Date.now() < deadline)
       assert.fail('Missing broker log for ' + requestId + ': ' + result)
     }
-    const frame = (action: string) => ({ topic: 'vacuum/control/inTopic', payload: { requestId: 'vacuum', action } })
+    const frame = (action: string) => ({ topic: 'vacuum/control/inTopic', payload: { action } })
     await vacuumState(null)
     const concurrentReplays = await Promise.all([
       executeVacuum('start-vacuum', startCleaning), executeVacuum('start-vacuum', startCleaning),
