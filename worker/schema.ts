@@ -65,7 +65,8 @@ export const vacuumButtonTable = sqliteTable('vacuum_button_presses', {
   id: integer().primaryKey({ autoIncrement: true }),
   requestId: text('request_id').notNull().unique(),
   button: text({ enum: vacuumButtons }).notNull(),
-})
+  deviceId: text('device_id').notNull().default('virtual-vacuum'),
+}, (table) => [index('vacuum_button_presses_device').on(table.deviceId, table.id)])
 
 export const googleLinkTable = sqliteTable('google_links', {
   id: text().notNull().primaryKey(),

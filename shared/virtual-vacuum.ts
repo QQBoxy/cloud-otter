@@ -1,6 +1,7 @@
 export const virtualVacuum = {
-  id: 'virtual-vacuum',
-  name: '掃地機',
+  id: 'roborock-vacuum',
+  name: '石頭掃地機',
+  pressesPath: '/api/devices/roborock-vacuum/button-presses',
 } as const
 
 export const vacuumButtons = ['start', 'dock'] as const

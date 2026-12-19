@@ -92,7 +92,8 @@ test('Worker protects assets and two administrators share announcements and expe
   await run(process.execPath, [wrangler, 'd1', 'execute', 'DB', '--local', '--persist-to', state, '--command',
     `INSERT INTO sessions VALUES ('${expiredHash}', 'test-one', 1), ('${activeHash}', 'test-two', ${initialExpiry});
      INSERT INTO reminders (id, username, revision, message, frequency, date, time, days, next_at)
-     VALUES ('past-reminder', 'test-one', 'seed', '過期提醒', 'once', '2020-01-01', '12:00', '[]', 1577851200000);`,
+     VALUES ('past-reminder', 'test-one', 'seed', '過期提醒', 'once', '2020-01-01', '12:00', '[]', 1577851200000);
+     INSERT INTO vacuum_button_presses (request_id, button) VALUES ('legacy-press', 'dock');`,
   ], wranglerOptions)
 
   const entrypoint = join(directory, 'worker.ts')
@@ -330,7 +331,7 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.ok(credentials.access_token && credentials.refresh_token)
 
     const light = { id: 'test-light' }
-    const vacuum = { id: 'virtual-vacuum' }
+    const vacuum = { id: 'roborock-vacuum' }
     const unknown = { id: '__proto__' }
     const fulfill = (intent: string, payload?: object, token: string | null = credentials.access_token, requestId = 'google-request') =>
       fetch(origin + '/fulfillment', {
@@ -347,7 +348,7 @@ test('Worker protects assets and two administrators share announcements and expe
         id: light.id, name: { name: '測試燈' }, type: 'action.devices.types.LIGHT',
         traits: ['action.devices.traits.OnOff'], willReportState: false,
       }, {
-        id: vacuum.id, name: { name: '掃地機' }, type: 'action.devices.types.VACUUM',
+        id: vacuum.id, name: { name: '石頭掃地機' }, type: 'action.devices.types.VACUUM',
         traits: ['action.devices.traits.StartStop', 'action.devices.traits.Dock'],
         attributes: { pausable: false }, willReportState: false,
       }] },
@@ -416,6 +417,21 @@ test('Worker protects assets and two administrators share announcements and expe
       ] } })
     }
     await vacuumState(null)
+    const removedId = 'virtual-vacuum'
+    const removed = await fulfill('QUERY', { devices: [{ id: removedId }] })
+    assert.deepEqual(await removed.json(), { requestId: 'google-request', payload: { devices: {
+      [removedId]: { online: false, status: 'ERROR', errorCode: 'deviceNotFound' },
+    } } })
+    const presses = '/api/devices/roborock-vacuum/button-presses'
+    assert.equal((await request(presses, 'POST', undefined, { button: 'dock' })).status, 401)
+    assert.equal((await request(presses, 'POST', first, { button: 'dock' }, 'https://example.invalid')).status, 403)
+    assert.equal((await request(presses, 'POST', first, { button: 'bad' })).status, 400)
+    for (const button of ['start', 'dock'] as const) {
+      const press = await request(presses, 'POST', first, { button })
+      assert.equal(press.status, 201)
+      assert.deepEqual(await press.json(), { button })
+      await vacuumState(button)
+    }
     await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
     await vacuumState('start')
     await vacuumResult('conflicting-buttons', await executeVacuum('conflicting-buttons', returnToDock, startCleaning), false)

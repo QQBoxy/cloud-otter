@@ -124,8 +124,14 @@ onUnmounted(() => {
     <section class="device" aria-labelledby="vacuum-heading">
       <span class="vacuum" aria-hidden="true"></span>
       <div>
-        <h2 id="vacuum-heading">虛擬{{ virtualVacuum.name }}</h2>
+        <h2 id="vacuum-heading">{{ virtualVacuum.name }}</h2>
         <p role="status">{{ vacuumStatus }}</p>
+        <div class="device-actions">
+          <ElButton :disabled="!!activeControl" :loading="activeControl === '啟停'"
+            @click="control('啟停', virtualVacuum.pressesPath, 'POST', { button: 'start' })">啟停</ElButton>
+          <ElButton :disabled="!!activeControl" :loading="activeControl === '開始回充'"
+            @click="control('開始回充', virtualVacuum.pressesPath, 'POST', { button: 'dock' })">開始回充</ElButton>
+        </div>
       </div>
     </section>
   </main>
