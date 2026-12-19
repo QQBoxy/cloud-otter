@@ -409,15 +409,17 @@ test('Worker protects assets and two administrators share announcements and expe
     await vacuumState(null)
     await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
     await vacuumState('start')
-    await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', {
-      ...startCleaning, params: { start: false },
-    }))
-    await vacuumState('start')
     await vacuumResult('conflicting-buttons', await executeVacuum('conflicting-buttons', returnToDock, startCleaning), false)
     await vacuumState('start')
     await vacuumResult('dock-vacuum', await executeVacuum('dock-vacuum', returnToDock))
     await vacuumState('dock')
     await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
+    await vacuumState('dock')
+    const stopCleaning = { ...startCleaning, params: { start: false } }
+    await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', stopCleaning))
+    await vacuumState('start')
+    await vacuumResult('dock-again', await executeVacuum('dock-again', returnToDock))
+    await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', stopCleaning))
     await vacuumState('dock')
 
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)

@@ -12,7 +12,7 @@ const status = computed(() => error.value || (
 const vacuumStatus = computed(() => {
   if (error.value) return error.value
   switch (lastButton.value) {
-    case 'start': return '已按下「開始掃地」'
+    case 'start': return '已按下「啟停」'
     case 'dock': return '已按下「開始回充」'
     case null: return '等待指令'
     default: return '讀取中…'

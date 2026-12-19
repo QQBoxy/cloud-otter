@@ -23,14 +23,15 @@ const deviceError = (errorCode: string) => ({ status: 'ERROR', errorCode })
 const success = (on: boolean) => ({ on, online: true })
 const vacuumIdleState = { online: true, isRunning: false, isDocked: false }
 
-function vacuumCommand(steps: Record<string, unknown>[]): VacuumButton | 'stop' | null {
+function vacuumButton(steps: Record<string, unknown>[]): VacuumButton | null {
   const [step] = steps
   if (steps.length !== 1 || !step) return null
   const { command, params } = step
   if (command === 'action.devices.commands.Dock' &&
     (params === undefined || (object(params) && Object.keys(params).length === 0))) return 'dock'
+  // Both directions use the same physical toggle button.
   if (command === 'action.devices.commands.StartStop' && object(params) &&
-    typeof params.start === 'boolean' && Object.keys(params).length === 1) return params.start ? 'start' : 'stop'
+    typeof params.start === 'boolean' && Object.keys(params).length === 1) return 'start'
   return null
 }
 
@@ -105,13 +106,12 @@ googleHome.post('/fulfillment', async (c) => {
       for (const [id, steps] of executions) {
         const ids = [id]
         if (id === virtualVacuum.id) {
-          const command = vacuumCommand(steps)
-          if (!command) {
+          const button = vacuumButton(steps)
+          if (!button) {
             commands.push({ ids, ...deviceError('functionNotSupported') })
             continue
           }
-          // The virtual buttons are momentary. Stop acknowledges idle without pressing either button.
-          const completed = command === 'stop' || await pressVacuumButton(c.env.DB, requestId, command, hash).catch(() => false)
+          const completed = await pressVacuumButton(c.env.DB, requestId, button, hash).catch(() => false)
           commands.push(completed ? { ids, status: 'SUCCESS', states: vacuumIdleState } : { ids, ...deviceError('hardError') })
           continue
         }
