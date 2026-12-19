@@ -1,6 +1,9 @@
 import { DurableObject } from 'cloudflare:workers'
 import { brokerUrl, openBrokerSocket } from './broker.ts'
+import { DeviceEvents } from './device-events.ts'
+import { readDeviceState } from './device-state.ts'
 import type { WorkerEnv } from './http.ts'
+import { readActiveSession } from './sessions.ts'
 
 type Bindings = WorkerEnv['Bindings']
 type Power = 0 | 1
@@ -19,6 +22,7 @@ export function fanBroker(env: Bindings) {
 }
 
 export class FanBroker extends DurableObject<Bindings> {
+  private readonly deviceEvents = new DeviceEvents()
   private socket?: WebSocket
   private connecting?: Promise<WebSocket | null>
   private queue = Promise.resolve<CommandResult>('unavailable')
@@ -34,6 +38,17 @@ export class FanBroker extends DurableObject<Bindings> {
       on: power === undefined ? null : power === 1,
       online: this.socket?.readyState === WebSocket.OPEN,
     }
+  }
+
+  openDeviceEvents(tokenHash: string, expiresAt: number) {
+    return this.deviceEvents.open(async () => {
+      if (!await readActiveSession(this.env.DB, tokenHash)) return null
+      return readDeviceState(this.env.DB, this.read())
+    }, expiresAt)
+  }
+
+  deviceStateChanged() {
+    this.deviceEvents.changed()
   }
 
   async start() {
@@ -93,6 +108,7 @@ export class FanBroker extends DurableObject<Bindings> {
               connection.send(JSON.stringify({ type: 'subscribe', topic: outTopic }))
             } else if (frame.type === 'subscribed' && frame.topic === outTopic) {
               this.socket = connection
+              this.deviceStateChanged()
               resolve(connection)
             } else if (frame.type === 'error') {
               disconnect()
@@ -121,6 +137,7 @@ export class FanBroker extends DurableObject<Bindings> {
   private disconnect(socket: WebSocket) {
     if (this.socket === socket) {
       this.socket = undefined
+      this.deviceStateChanged()
       this.command?.disconnected()
     }
     if (socket.readyState === WebSocket.OPEN) socket.close(1000)
@@ -130,6 +147,7 @@ export class FanBroker extends DurableObject<Bindings> {
     const command = this.command
     if (value === 0 || value === 1) {
       await this.ctx.storage.put(stateKey, value)
+      this.deviceStateChanged()
       if (command === this.command) command?.reported(value)
     }
     // Acknowledge after persisting valid state. Discard invalid payloads so they are not replayed.

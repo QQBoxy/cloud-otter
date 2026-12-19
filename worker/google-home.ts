@@ -4,7 +4,8 @@ import { Hono } from 'hono'
 import { fan } from '../shared/fan.ts'
 import { testLight } from '../shared/test-light.ts'
 import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
-import { readTestLight, recordVacuumRequest, writeTestLight } from './devices.ts'
+import { readTestLight } from './device-state.ts'
+import { recordVacuumRequest, writeTestLight } from './devices.ts'
 import { fanBroker } from './fan-broker.ts'
 import { googleBearerHash, googleConfig } from './google-oauth.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
@@ -60,6 +61,9 @@ googleHome.post('/fulfillment', async (c) => {
   const input: unknown = inputs[0]
   if (!object(input)) return badRequest()
   const respond = (payload: object) => c.json({ requestId, payload })
+  const publishDeviceState = () => c.executionCtx.waitUntil(
+    fanBroker(c.env).deviceStateChanged().catch(() => console.warn('Unable to notify device streams')),
+  )
 
   switch (input.intent) {
     case 'action.devices.SYNC':
@@ -127,6 +131,7 @@ googleHome.post('/fulfillment', async (c) => {
           const action = button === 'dock' ? 'dock' : 'toggle'
           logVacuumPublish(requestId, action, 'google_execute', result)
           if (result === 'accepted') {
+            publishDeviceState()
             c.executionCtx.waitUntil(publishVacuumRequest(c.env, requestId, action))
           }
           commands.push(result === 'rejected' ? { ids, ...deviceError('hardError') } : { ids, status: 'SUCCESS', states: vacuumIdleState })
@@ -158,6 +163,7 @@ googleHome.post('/fulfillment', async (c) => {
         const authorized = exists(db.select({ linkId: googleAccessTable.linkId }).from(googleAccessTable)
           .where(and(activeToken(), eq(googleAccessTable.linkId, link.id))))
         const updated = await writeTestLight(c.env.DB, on, authorized).catch(() => null)
+        if (updated) publishDeviceState()
         commands.push(updated ? { ids, status: 'SUCCESS', states: success(updated.on) } : { ids, ...deviceError('hardError') })
       }
       return respond({ commands })

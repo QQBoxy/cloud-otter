@@ -35,16 +35,20 @@ export async function authenticate(c: Context<WorkerEnv>) {
   if (!token || !tokenPattern.test(token)) return false
 
   const hash = tokenHash(token, c.env.SESSION_KEY)
-  const session = await drizzle(c.env.DB)
-    .select({ username: sessionTable.username, expires_at: sessionTable.expiresAt })
-    .from(sessionTable)
-    .where(and(eq(sessionTable.tokenHash, hash), gt(sessionTable.expiresAt, Date.now())))
-    .get()
+  const session = await readActiveSession(c.env.DB, hash)
   if (!session) return false
 
   c.set('session', session)
   c.set('tokenHash', hash)
   return true
+}
+
+export function readActiveSession(database: D1Database, hash: string) {
+  return drizzle(database)
+    .select({ username: sessionTable.username, expires_at: sessionTable.expiresAt })
+    .from(sessionTable)
+    .where(and(eq(sessionTable.tokenHash, hash), gt(sessionTable.expiresAt, Date.now())))
+    .get()
 }
 
 sessions.post('/', async (c) => {

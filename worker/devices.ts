@@ -1,32 +1,19 @@
-import { and, desc, eq, exists, gt, sql, type SQL } from 'drizzle-orm'
+import { and, eq, exists, gt, sql, type SQL } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
-import { fan } from '../shared/fan.ts'
 import { testLight } from '../shared/test-light.ts'
-import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
+import type { VacuumButton } from '../shared/vacuum.ts'
+import { readDeviceState, readTestLight } from './device-state.ts'
 import { fanBroker } from './fan-broker.ts'
 import type { WorkerEnv } from './http.ts'
 import { googleAccessTable, testLightTable, vacuumButtonTable } from './schema.ts'
 
 export const devices = new Hono<WorkerEnv>()
 
-export async function readTestLight(database: D1Database) {
-  const light = await drizzle(database).select().from(testLightTable)
-    .where(eq(testLightTable.id, testLight.id)).get()
-  if (!light) throw new Error('Test light is missing')
-  return light
-}
-
 export function writeTestLight(database: D1Database, on: boolean, authorized: SQL) {
   return drizzle(database).update(testLightTable).set({ on })
     .where(and(eq(testLightTable.id, testLight.id), authorized))
     .returning({ on: testLightTable.on }).get()
-}
-
-export async function readVacuum(database: D1Database) {
-  const latest = await drizzle(database).select({ button: vacuumButtonTable.button }).from(vacuumButtonTable)
-    .orderBy(desc(vacuumButtonTable.id)).limit(1).get()
-  return { id: vacuum.id, lastButton: latest?.button ?? null }
 }
 
 export async function recordVacuumRequest(database: D1Database, requestId: string, button: VacuumButton, tokenHash: string) {
@@ -48,10 +35,10 @@ export async function recordVacuumRequest(database: D1Database, requestId: strin
 }
 
 devices.get('/api/devices', async (c) => {
-  const [light, vacuum, fanState] = await Promise.all([
-    readTestLight(c.env.DB), readVacuum(c.env.DB), fanBroker(c.env).read().catch(() => null),
-  ])
-  return c.json({ light, vacuum, fan: { id: fan.id, on: fanState?.online ? fanState.on : null } })
+  return c.json(await readDeviceState(c.env.DB, fanBroker(c.env).read().catch(() => null)))
 })
+
+devices.get('/api/devices/events', (c) =>
+  fanBroker(c.env).openDeviceEvents(c.get('tokenHash'), c.get('session').expires_at))
 
 devices.get(testLight.path, async (c) => c.json(await readTestLight(c.env.DB)))

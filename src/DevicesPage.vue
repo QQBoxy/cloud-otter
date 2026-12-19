@@ -8,12 +8,10 @@ const on = ref<boolean>()
 const fanOn = ref<boolean | null>()
 const lastButton = ref<VacuumButton | null>()
 const error = ref('')
-const status = computed(() => error.value || (
-  on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈'
-))
-const fanStatus = computed(() => error.value || (
-  fanOn.value === undefined ? '讀取中…' : fanOn.value === null ? '尚無狀態回報' : fanOn.value ? '開啟' : '關閉'
-))
+const status = computed(() => on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈')
+const fanStatus = computed(() =>
+  fanOn.value === undefined ? '讀取中…' : fanOn.value === null ? '尚無狀態回報' : fanOn.value ? '開啟' : '關閉',
+)
 const vacuumRequest = computed(() => {
   switch (lastButton.value) {
     case 'start': return '已請求啟停'
@@ -21,67 +19,57 @@ const vacuumRequest = computed(() => {
     default: return ''
   }
 })
-let timer: number | undefined
-let pending: AbortController | undefined
-let mounted = false
+let events: EventSource | undefined
 
-async function refresh() {
-  if (!mounted || document.hidden || pending) return
-  const controller = new AbortController()
-  pending = controller
-  try {
-    const response = await fetch('/api/devices', { cache: 'no-store', signal: controller.signal })
-    if (!response.ok) throw new Error('Unable to read devices')
-    const data = await response.json() as {
-      light?: { id?: unknown; on?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
-      fan?: { id?: unknown; on?: unknown }
-    } | null
-    const button = data?.vacuum?.lastButton
-    if (data?.light?.id !== testLight.id || typeof data.light.on !== 'boolean' ||
-      data.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button)) ||
-      data.fan?.id !== fan.id || (data.fan.on !== null && typeof data.fan.on !== 'boolean')) {
-      throw new Error('Invalid device state')
-    }
-    if (!controller.signal.aborted) {
-      on.value = data.light.on
-      fanOn.value = data.fan.on
+function start() {
+  if (events || document.hidden) return
+  if (on.value !== undefined) error.value = '正在重新連線…'
+  const stream = new EventSource('/api/devices/events')
+  events = stream
+  stream.onmessage = ({ data }) => {
+    if (events !== stream) return
+    try {
+      const state = JSON.parse(data) as {
+        light?: { id?: unknown; on?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
+        fan?: { id?: unknown; on?: unknown }
+      } | null
+      const button = state?.vacuum?.lastButton
+      if (state?.light?.id !== testLight.id || typeof state.light.on !== 'boolean' ||
+        state.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button)) ||
+        state.fan?.id !== fan.id || (state.fan.on !== null && typeof state.fan.on !== 'boolean')) {
+        throw new Error('Invalid device state')
+      }
+      on.value = state.light.on
+      fanOn.value = state.fan.on
       lastButton.value = button
       error.value = ''
-    }
-  } catch {
-    if (!controller.signal.aborted) {
-      on.value = undefined
-      fanOn.value = undefined
-      lastButton.value = undefined
+    } catch {
       error.value = '無法讀取裝置狀態。'
     }
-  } finally {
-    pending = undefined
-    if (mounted && !document.hidden) {
-      if (controller.signal.aborted) void refresh()
-      else timer = window.setTimeout(refresh, 2000)
+  }
+  stream.onerror = () => {
+    if (events === stream) {
+      error.value = stream.readyState === EventSource.CLOSED ? '無法連線取得裝置狀態。' : '正在重新連線…'
     }
   }
 }
 
 function stop() {
-  window.clearTimeout(timer)
-  pending?.abort()
+  events?.close()
+  events = undefined
 }
 
 function visibilityChanged() {
   if (document.hidden) stop()
-  else void refresh()
+  else start()
 }
 
 onMounted(() => {
-  mounted = true
   document.addEventListener('visibilitychange', visibilityChanged)
-  void refresh()
+  start()
 })
 
 onUnmounted(() => {
-  mounted = false
   document.removeEventListener('visibilitychange', visibilityChanged)
   stop()
 })
@@ -90,6 +78,7 @@ onUnmounted(() => {
 <template>
   <main class="page">
     <h1>裝置</h1>
+    <p v-if="error" role="status">{{ error }}</p>
     <section class="device" aria-labelledby="test-light-heading">
       <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: on === true }"></span></span>
       <div>

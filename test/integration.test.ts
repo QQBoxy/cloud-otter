@@ -129,6 +129,7 @@ test('Worker protects assets and two administrators share announcements and expe
         if (mode === 'invalid') fanReport('1')
         if (mode === 'wrong-topic') fanReport(1, 'other/power/outTopic')
         if (mode === 'manual-on') fanReport(1)
+        if (mode === 'manual-off') fanReport(0)
         if (mode === 'close') fanSocket.close(1000)
         return fanBroker.frames
       }
@@ -607,10 +608,64 @@ test('Worker protects assets and two administrators share announcements and expe
     await waitForFan(fanState(true))
     const appDevices = await (await status('/api/devices', 200, second)).json() as { fan: object }
     assert.deepEqual(appDevices.fan, { ...fan, on: true })
-    await fanFrames('close')
-    await waitForFan(offline)
+    const eventsPath = '/api/devices/events'
+    await status(eventsPath, 401)
+    const openDeviceEvents = async (cookie: string) => {
+      const connection = new AbortController()
+      const response = await fetch(origin + eventsPath, {
+        headers: { Cookie: cookie, Accept: 'text/event-stream' },
+        signal: AbortSignal.any([connection.signal, AbortSignal.timeout(10_000)]),
+      })
+      assert.equal(response.status, 200)
+      assert.match(response.headers.get('content-type') ?? '', /^text\/event-stream/)
+      assert.equal(response.headers.get('cache-control'), 'no-store')
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      return {
+        close: () => connection.abort(),
+        async next() {
+          while (!buffer.includes('\n\n')) {
+            const { done, value } = await reader.read()
+            assert.equal(done, false, 'SSE closed before sending a device snapshot')
+            buffer += decoder.decode(value, { stream: true })
+          }
+          const end = buffer.indexOf('\n\n')
+          const event = buffer.slice(0, end)
+          buffer = buffer.slice(end + 2)
+          assert.match(event, /^data: /)
+          return JSON.parse(event.slice(6))
+        },
+      }
+    }
+    const snapshot = (on: boolean, lastButton: 'start' | 'dock', fanOn: boolean | null) => ({
+      light: { ...light, on }, vacuum: { ...vacuum, lastButton }, fan: { ...fan, on: fanOn },
+    })
+    assert.ok(second)
+    const events = await openDeviceEvents(second)
+    try {
+      assert.deepEqual(await events.next(), snapshot(false, 'dock', true))
+      assert.equal((await execute(true)).status, 200)
+      assert.deepEqual(await events.next(), snapshot(true, 'dock', true))
+      await vacuumResult('stream-vacuum', await executeVacuum('stream-vacuum', startCleaning))
+      assert.deepEqual(await events.next(), snapshot(true, 'start', true))
+      await fanFrames('close')
+      assert.deepEqual(await events.next(), snapshot(true, 'start', null))
+    } finally {
+      events.close()
+    }
+
+    // State can change while no browser is listening. A new stream starts with the latest snapshot.
     await fanFrames('start')
-    assert.deepEqual(await queryFan(), fanState(true))
+    assert.equal((await execute(false)).status, 200)
+    const reconnected = await openDeviceEvents(second)
+    try {
+      assert.deepEqual(await reconnected.next(), snapshot(false, 'start', true))
+      await fanFrames('manual-off')
+      assert.deepEqual(await reconnected.next(), snapshot(false, 'start', false))
+    } finally {
+      reconnected.close()
+    }
 
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
     await expectError(await execute('true'), 'functionNotSupported')
