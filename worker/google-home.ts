@@ -1,9 +1,11 @@
 import { and, eq, exists, gt, inArray } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
+import { fan } from '../shared/fan.ts'
 import { testLight } from '../shared/test-light.ts'
 import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
 import { readTestLight, recordVacuumRequest, writeTestLight } from './devices.ts'
+import { fanBroker } from './fan-broker.ts'
 import { googleBearerHash, googleConfig } from './google-oauth.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
 import { googleAccessTable, googleLinkTable } from './schema.ts'
@@ -73,6 +75,10 @@ googleHome.post('/fulfillment', async (c) => {
             traits: ['action.devices.traits.StartStop', 'action.devices.traits.Dock'],
             name: { name: vacuum.name }, attributes: { pausable: false }, willReportState: false,
           },
+          {
+            id: fan.id, type: 'action.devices.types.SWITCH', traits: ['action.devices.traits.OnOff'],
+            name: { name: fan.name }, willReportState: false,
+          },
         ],
       })
     case 'action.devices.DISCONNECT':
@@ -81,10 +87,15 @@ googleHome.post('/fulfillment', async (c) => {
     case 'action.devices.QUERY': {
       if (!object(input.payload) || !targets(input.payload.devices)) return badRequest()
       const ids = new Set(input.payload.devices.map(({ id }) => id))
-      const light = ids.has(testLight.id) ? await readTestLight(c.env.DB).catch(() => null) : null
+      const [light, fanState] = await Promise.all([
+        ids.has(testLight.id) ? readTestLight(c.env.DB).catch(() => null) : null,
+        ids.has(fan.id) ? fanBroker(c.env).read().catch(() => null) : null,
+      ])
       const readings = new Map<string, object>([
         [testLight.id, light ? { status: 'SUCCESS', ...success(light.on) } : deviceError('hardError')],
         [vacuum.id, { status: 'SUCCESS', ...vacuumIdleState }],
+        [fan.id, fanState?.online && fanState.on !== null
+          ? { status: 'SUCCESS', ...success(fanState.on) } : { status: 'OFFLINE' }],
       ])
       return respond({
         devices: Object.fromEntries([...ids].map((id) => [
@@ -121,7 +132,7 @@ googleHome.post('/fulfillment', async (c) => {
           commands.push(result === 'rejected' ? { ids, ...deviceError('hardError') } : { ids, status: 'SUCCESS', states: vacuumIdleState })
           continue
         }
-        if (id !== testLight.id) {
+        if (id !== testLight.id && id !== fan.id) {
           commands.push({ ids, ...deviceError('deviceNotFound') })
           continue
         }
@@ -135,6 +146,12 @@ googleHome.post('/fulfillment', async (c) => {
         }
         if (on === undefined) {
           commands.push({ ids, ...deviceError('functionNotSupported') })
+          continue
+        }
+        if (id === fan.id) {
+          const result = await fanBroker(c.env).setPower(on).catch(() => 'unavailable')
+          if (result === 'confirmed') commands.push({ ids, status: 'SUCCESS', states: success(on) })
+          else commands.push({ ids, status: result === 'published' ? 'PENDING' : 'OFFLINE' })
           continue
         }
         // All supported commands set an absolute state. Persist the final state in one update.

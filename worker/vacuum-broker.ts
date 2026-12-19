@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
+import { brokerUrl, openBrokerSocket } from './broker.ts'
 import type { WorkerEnv } from './http.ts'
 
 type VacuumAction = 'toggle' | 'dock'
@@ -39,12 +40,11 @@ export class VacuumPublisher extends DurableObject<Bindings> {
       log('unconfirmed', 'missing_token')
       return
     }
-    const url = URL.parse(this.env.BROKER_URL ?? '')
-    if (!url || (url.protocol !== 'wss:' && url.protocol !== 'https:') || url.username || url.password) {
+    const url = brokerUrl(this.env.BROKER_URL)
+    if (!url) {
       log('unconfirmed', 'invalid_broker_url')
       return
     }
-    url.protocol = 'https:'
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
       log('unconfirmed', 'queue_timeout')
@@ -55,14 +55,8 @@ export class VacuumPublisher extends DurableObject<Bindings> {
     const timeout = setTimeout(() => controller.abort(), Math.min(remaining, publishTimeoutMs))
     let socket: WebSocket | null = null
     try {
-      const upgrade = await fetch(url.href, {
-        headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + token, 'X-Client-ID': clientId },
-        redirect: 'error',
-        signal,
-      })
-      socket = upgrade.webSocket
+      socket = await openBrokerSocket(url, token, clientId, signal)
       if (!socket) {
-        await upgrade.body?.cancel()
         log('unconfirmed', 'handshake_rejected')
         return
       }

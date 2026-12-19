@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { fan } from '../shared/fan.ts'
 import { testLight } from '../shared/test-light.ts'
 import { isVacuumButton, vacuum, type VacuumButton } from '../shared/vacuum.ts'
 
 const on = ref<boolean>()
+const fanOn = ref<boolean | null>()
 const lastButton = ref<VacuumButton | null>()
 const error = ref('')
 const status = computed(() => error.value || (
   on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈'
+))
+const fanStatus = computed(() => error.value || (
+  fanOn.value === undefined ? '讀取中…' : fanOn.value === null ? '尚無狀態回報' : fanOn.value ? '開啟' : '關閉'
 ))
 const vacuumRequest = computed(() => {
   switch (lastButton.value) {
@@ -29,20 +34,24 @@ async function refresh() {
     if (!response.ok) throw new Error('Unable to read devices')
     const data = await response.json() as {
       light?: { id?: unknown; on?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
+      fan?: { id?: unknown; on?: unknown }
     } | null
     const button = data?.vacuum?.lastButton
     if (data?.light?.id !== testLight.id || typeof data.light.on !== 'boolean' ||
-      data.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button))) {
+      data.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button)) ||
+      data.fan?.id !== fan.id || (data.fan.on !== null && typeof data.fan.on !== 'boolean')) {
       throw new Error('Invalid device state')
     }
     if (!controller.signal.aborted) {
       on.value = data.light.on
+      fanOn.value = data.fan.on
       lastButton.value = button
       error.value = ''
     }
   } catch {
     if (!controller.signal.aborted) {
       on.value = undefined
+      fanOn.value = undefined
       lastButton.value = undefined
       error.value = '無法讀取裝置狀態。'
     }
@@ -94,6 +103,12 @@ onUnmounted(() => {
         <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
         <p role="status">停止</p>
         <p v-if="vacuumRequest">{{ vacuumRequest }}</p>
+      </div>
+    </section>
+    <section class="device" aria-labelledby="fan-heading">
+      <div>
+        <h2 id="fan-heading">{{ fan.name }}</h2>
+        <p role="status">{{ fanStatus }}</p>
       </div>
     </section>
   </main>
