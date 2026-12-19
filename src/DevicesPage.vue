@@ -91,14 +91,14 @@ onUnmounted(() => {
   <main class="page">
     <h1>裝置</h1>
     <section class="device" aria-labelledby="test-light-heading">
-      <span v-if="on !== undefined" class="bulb" :class="{ lit: on }" aria-hidden="true"></span>
+      <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: on === true }"></span></span>
       <div>
         <h2 id="test-light-heading">{{ testLight.name }}</h2>
         <p role="status">{{ status }}</p>
       </div>
     </section>
     <section class="device" aria-labelledby="vacuum-heading">
-      <span class="vacuum" aria-hidden="true"></span>
+      <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
       <div>
         <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
         <p role="status">停止</p>
@@ -106,6 +106,9 @@ onUnmounted(() => {
       </div>
     </section>
     <section class="device" aria-labelledby="fan-heading">
+      <span class="device-icon" aria-hidden="true">
+        <span class="fan"><span></span><span></span><span></span></span>
+      </span>
       <div>
         <h2 id="fan-heading">{{ fan.name }}</h2>
         <p role="status">{{ fanStatus }}</p>
@@ -135,6 +138,13 @@ onUnmounted(() => {
 
 .device p {
   margin-top: 0.35rem;
+}
+
+.device-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 2.25rem;
+  height: 2.5rem;
 }
 
 .bulb {
@@ -168,7 +178,6 @@ onUnmounted(() => {
   box-sizing: border-box;
   width: 2.25rem;
   height: 2.25rem;
-  flex: 0 0 auto;
   border: 2px solid currentColor;
   border-radius: 50%;
 }
@@ -180,6 +189,36 @@ onUnmounted(() => {
   margin: 0.375rem auto;
   border: 1px solid currentColor;
   border-radius: 50%;
+  content: '';
+}
+
+.fan {
+  position: relative;
+  width: 2.25rem;
+  height: 2.25rem;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+.fan > span {
+  position: absolute;
+  left: calc(50% - 0.28rem);
+  bottom: 50%;
+  width: 0.56rem;
+  height: 0.76rem;
+  border-radius: 75% 45% 65% 15%;
+  background: currentColor;
+  transform-origin: center bottom;
+}
+
+.fan > span:nth-child(2) { rotate: 120deg; }
+.fan > span:nth-child(3) { rotate: 240deg; }
+
+.fan::after {
+  position: absolute;
+  inset: calc(50% - 0.18rem);
+  border-radius: 50%;
+  background: currentColor;
   content: '';
 }
 </style>
