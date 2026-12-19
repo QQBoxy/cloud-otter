@@ -1,4 +1,5 @@
 import type { Context } from 'hono'
+import type { FanBroker } from './fan-broker.ts'
 import type { ReminderSchedule } from './reminders.ts'
 import type { VacuumPublisher } from './vacuum-broker.ts'
 
@@ -10,6 +11,7 @@ export type WorkerEnv = {
     DB: D1Database
     REMINDER_SCHEDULE: DurableObjectNamespace<ReminderSchedule>
     VACUUM_PUBLISHER: DurableObjectNamespace<VacuumPublisher>
+    FAN_BROKER: DurableObjectNamespace<FanBroker>
     LOGIN_IP_LIMIT: { limit(input: { key: string }): Promise<{ success: boolean }> }
     ADMIN_1_USERNAME: string
     ADMIN_1_PASSWORD_HASH: string

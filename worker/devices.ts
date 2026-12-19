@@ -1,8 +1,10 @@
 import { and, desc, eq, exists, gt, sql, type SQL } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
+import { fan } from '../shared/fan.ts'
 import { testLight } from '../shared/test-light.ts'
 import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
+import { fanBroker } from './fan-broker.ts'
 import type { WorkerEnv } from './http.ts'
 import { googleAccessTable, testLightTable, vacuumButtonTable } from './schema.ts'
 
@@ -46,8 +48,10 @@ export async function recordVacuumRequest(database: D1Database, requestId: strin
 }
 
 devices.get('/api/devices', async (c) => {
-  const [light, vacuum] = await Promise.all([readTestLight(c.env.DB), readVacuum(c.env.DB)])
-  return c.json({ light, vacuum })
+  const [light, vacuum, fanState] = await Promise.all([
+    readTestLight(c.env.DB), readVacuum(c.env.DB), fanBroker(c.env).read().catch(() => null),
+  ])
+  return c.json({ light, vacuum, fan: { id: fan.id, on: fanState?.online ? fanState.on : null } })
 })
 
 devices.get(testLight.path, async (c) => c.json(await readTestLight(c.env.DB)))

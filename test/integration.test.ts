@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { promisify } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import { unstable_startWorker } from 'wrangler'
 import type { TransactionPage, YearSummary } from '../shared/ledger.ts'
 import { familyMenuPage } from '../shared/pages.ts'
@@ -102,9 +102,15 @@ test('Worker protects assets and two administrators share announcements and expe
   const entrypoint = join(directory, 'worker.ts')
   await writeFile(entrypoint, `
     export { ReminderSchedule } from ${JSON.stringify(resolve('worker/index.ts'))}
-    import worker, { VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
+    import worker, { FanBroker as Fan, VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
     const pushCounts = { first: 0, second: 0 }
     const broker = { mode: 'published', handshakes: [], frames: [], logs: [] }
+    const fanBroker = { frames: [], reports: true }
+    let fanSocket
+    let fanDeliveryId = 0
+    const fanReport = (value, topic = 'duckfan/power/outTopic') => fanSocket.send(JSON.stringify({
+      type: 'message', topic, payload: { value }, deliveryId: ++fanDeliveryId,
+    }))
     const info = console.info.bind(console)
     console.info = (entry, ...rest) => {
       if (entry?.event === 'vacuum_control') broker.logs.push(entry)
@@ -116,13 +122,41 @@ test('Worker protects assets and two administrators share announcements and expe
         return broker
       }
     }
+    export class FanBroker extends Fan {
+      async fixtures(mode) {
+        if (mode === 'start') await this.start()
+        if (mode === 'silent') fanBroker.reports = false
+        if (mode === 'invalid') fanReport('1')
+        if (mode === 'wrong-topic') fanReport(1, 'other/power/outTopic')
+        if (mode === 'manual-on') fanReport(1)
+        if (mode === 'close') fanSocket.close(1000)
+        return fanBroker.frames
+      }
+    }
     const fetch = globalThis.fetch.bind(globalThis)
     globalThis.fetch = async (url, init) => {
       const headers = new Headers(init?.headers)
       if (headers.get('upgrade') === 'websocket') {
-        const valid = url === 'https://broker-test.invalid/v1/ws' &&
-          headers.get('x-client-id') === 'cloud-otter' &&
+        const authenticated = url === 'https://broker-test.invalid/v1/ws' &&
           headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
+        const clientId = headers.get('x-client-id')
+        if (authenticated && clientId === 'cloud-otter-fan') {
+          const [client, server] = Object.values(new WebSocketPair())
+          fanSocket = server
+          server.accept()
+          server.addEventListener('message', ({ data }) => {
+            const frame = JSON.parse(data)
+            fanBroker.frames.push(frame)
+            if (frame.type === 'subscribe') server.send(JSON.stringify({ type: 'subscribed', topic: frame.topic }))
+            if (frame.topic === 'duckfan/power/inTopic') {
+              server.send(JSON.stringify({ type: 'published', topic: frame.topic }))
+              if (fanBroker.reports) fanReport(frame.payload.value)
+            }
+          })
+          server.send(JSON.stringify({ type: 'ready' }))
+          return new Response(null, { status: 101, webSocket: client })
+        }
+        const valid = authenticated && clientId === 'cloud-otter'
         const mode = broker.mode
         broker.handshakes.push({ valid, mode })
         if (!valid || mode === 'reject') return new Response(null, { status: 401 })
@@ -162,6 +196,10 @@ test('Worker protects assets and two administrators share announcements and expe
         if (path === '/__test/vacuum/broker') {
           const mode = new URL(request.url).searchParams.get('mode')
           return Response.json(await env.VACUUM_PUBLISHER.getByName('cloud-otter').fixtures(mode))
+        }
+        if (path === '/__test/fan/broker') {
+          const mode = new URL(request.url).searchParams.get('mode')
+          return Response.json(await env.FAN_BROKER.getByName('cloud-otter-fan').fixtures(mode))
         }
         if (new URL(request.url).pathname === '/__test/push-counts') return Response.json(pushCounts)
         return worker.fetch(request, env, ctx)
@@ -273,6 +311,12 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.equal(firstLogin.status, 201)
   assert.equal(secondLogin.status, 201)
   assert.equal(firstLogin.headers.get('location'), '/api/sessions/current')
+  for (let attempt = 0; attempt < 7; attempt++) {
+    assert.equal((await login('test-one', 'wrong password')).status, 401)
+  }
+  const throttled = await login('test-one', 'wrong password')
+  assert.equal(throttled.status, 429)
+  assert.equal(throttled.headers.get('retry-after'), '60')
   const setCookie = firstLogin.headers.get('set-cookie')
   assert.ok(setCookie)
   assert.match(setCookie, /HttpOnly/i)
@@ -291,7 +335,7 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.match(await (await status('/transaction/total', 200, second)).text(), favicon)
   assert.equal((await status('/api/sessions/current', 200, second).then((r) => r.json()) as { username: string }).username, 'test-two')
 
-  await t.test('Google Home links devices, controls the light and publishes vacuum requests', async () => {
+  await t.test('Google Home links devices, controls the light and fan, and publishes vacuum requests', async () => {
     const callback = 'https://oauth-redirect.googleusercontent.com/r/otter-test'
     const state = ' google+state&"<🙂\r\n'
     const authorize = '/oauth/authorize'
@@ -369,6 +413,7 @@ test('Worker protects assets and two administrators share announcements and expe
 
     const light = { id: 'test-light' }
     const vacuum = { id: 'vacuum' }
+    const fan = { id: 'fan' }
     const unknown = { id: '__proto__' }
     const fulfill = (intent: string, payload?: object, token: string | null = credentials.access_token, requestId = 'google-request') =>
       fetch(origin + '/fulfillment', {
@@ -388,6 +433,9 @@ test('Worker protects assets and two administrators share announcements and expe
         id: vacuum.id, name: { name: '掃地機' }, type: 'action.devices.types.VACUUM',
         traits: ['action.devices.traits.StartStop', 'action.devices.traits.Dock'],
         attributes: { pausable: false }, willReportState: false,
+      }, {
+        id: fan.id, name: { name: '電風扇' }, type: 'action.devices.types.SWITCH',
+        traits: ['action.devices.traits.OnOff'], willReportState: false,
       }] },
     })
 
@@ -425,7 +473,7 @@ test('Worker protects assets and two administrators share announcements and expe
     const vacuumState = async (lastButton: 'start' | 'dock' | null) => {
       const app = await status('/api/devices', 200, second)
       assert.equal(app.headers.get('cache-control'), 'no-store')
-      assert.deepEqual(await app.json(), { light: { id: light.id, on: false }, vacuum: { ...vacuum, lastButton } })
+      assert.deepEqual(await app.json(), { light: { id: light.id, on: false }, vacuum: { ...vacuum, lastButton }, fan: { ...fan, on: null } })
       const response = await fulfill('QUERY', { devices: [vacuum] })
       assert.equal(response.status, 200)
       assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { devices: {
@@ -509,6 +557,61 @@ test('Worker protects assets and two administrators share announcements and expe
       { valid: true, mode: 'published' },
     ])
 
+    const fanFrames = async (mode = '') => {
+      const response = await request('/__test/fan/broker?mode=' + mode)
+      assert.equal(response.status, 200)
+      return await response.json() as object[]
+    }
+    const queryFan = async () => {
+      const response = await fulfill('QUERY', { devices: [fan] })
+      assert.equal(response.status, 200)
+      return (await response.json() as { payload: { devices: Record<string, object> } }).payload.devices[fan.id]
+    }
+    const executeFan = async (on: unknown) => {
+      const response = await fulfill('EXECUTE', { commands: [{ devices: [fan], execution: [onOff(on)] }] })
+      assert.equal(response.status, 200, await response.clone().text())
+      return (await response.json() as { payload: { commands: object[] } }).payload.commands[0]
+    }
+    const fanState = (on: boolean) => ({ on, online: true, status: 'SUCCESS' })
+    const outTopic = 'duckfan/power/outTopic'
+    const offline = { online: false, status: 'OFFLINE' }
+    const waitForFan = async (expected: object) => {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const state = await queryFan()
+        if (isDeepStrictEqual(state, expected)) return
+        await delay(25)
+      }
+      assert.deepEqual(await queryFan(), expected)
+    }
+    await fanFrames('start')
+    assert.deepEqual(await queryFan(), offline)
+    assert.deepEqual(await executeFan('true'), { ids: [fan.id], status: 'ERROR', errorCode: 'functionNotSupported' })
+    for (const on of [true, false]) {
+      assert.deepEqual(await executeFan(on), { ids: [fan.id], status: 'SUCCESS', states: { on, online: true } })
+      assert.deepEqual(await queryFan(), fanState(on))
+    }
+    assert.deepEqual(await fanFrames(), [
+      { type: 'subscribe', topic: outTopic },
+      { topic: 'duckfan/power/inTopic', payload: { value: 1 } },
+      { type: 'ack', topic: outTopic, deliveryId: 1 },
+      { topic: 'duckfan/power/inTopic', payload: { value: 0 } },
+      { type: 'ack', topic: outTopic, deliveryId: 2 },
+    ])
+    await fanFrames('invalid')
+    await fanFrames('wrong-topic')
+    assert.deepEqual(await queryFan(), fanState(false))
+    await fanFrames('silent')
+    assert.deepEqual(await executeFan(true), { ids: [fan.id], status: 'PENDING' })
+    assert.deepEqual(await queryFan(), fanState(false))
+    await fanFrames('manual-on')
+    await waitForFan(fanState(true))
+    const appDevices = await (await status('/api/devices', 200, second)).json() as { fan: object }
+    assert.deepEqual(appDevices.fan, { ...fan, on: true })
+    await fanFrames('close')
+    await waitForFan(offline)
+    await fanFrames('start')
+    assert.deepEqual(await queryFan(), fanState(true))
+
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
     await expectError(await execute('true'), 'functionNotSupported')
     await expectError(await fulfill('EXECUTE', { commands: [
@@ -545,7 +648,7 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.equal(otherSync.status, 200)
     const otherData = await otherSync.json() as { payload: { agentUserId: string; devices: { id: string }[] } }
     assert.equal(otherData.payload.agentUserId, 'cloud-otter-admin-2')
-    assert.deepEqual(otherData.payload.devices.map(({ id }) => id), [light.id, vacuum.id])
+    assert.deepEqual(otherData.payload.devices.map(({ id }) => id), [light.id, vacuum.id, fan.id])
     const otherExecute = await fulfill('EXECUTE', { commands: [{ devices: [light], execution: [onOff(false)] }] }, other)
     assert.equal(otherExecute.status, 200)
     await lamp(false)
@@ -779,11 +882,4 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.equal((await request('/api/sessions/current', 'DELETE', first)).status, 204)
   await status(collection, 401, first)
   await status(collection, 200, second)
-
-  for (let attempt = 0; attempt < 7; attempt++) {
-    assert.equal((await login('test-one', 'wrong password')).status, 401)
-  }
-  const throttled = await login('test-one', 'wrong password')
-  assert.equal(throttled.status, 429)
-  assert.equal(throttled.headers.get('retry-after'), '60')
 })
