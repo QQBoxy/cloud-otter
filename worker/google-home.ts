@@ -2,11 +2,12 @@ import { and, eq, exists, gt, inArray } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
 import { testLight } from '../shared/test-light.ts'
-import { virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
-import { pressVacuumButton, readTestLight, writeTestLight } from './devices.ts'
+import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
+import { readTestLight, recordVacuumRequest, writeTestLight } from './devices.ts'
 import { googleBearerHash, googleConfig } from './google-oauth.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
 import { googleAccessTable, googleLinkTable } from './schema.ts'
+import { logVacuumPublish, publishVacuumRequest } from './vacuum-broker.ts'
 
 export const googleHome = new Hono<WorkerEnv>()
 
@@ -68,9 +69,9 @@ googleHome.post('/fulfillment', async (c) => {
             name: { name: testLight.name }, willReportState: false,
           },
           {
-            id: virtualVacuum.id, type: 'action.devices.types.VACUUM',
+            id: vacuum.id, type: 'action.devices.types.VACUUM',
             traits: ['action.devices.traits.StartStop', 'action.devices.traits.Dock'],
-            name: { name: virtualVacuum.name }, attributes: { pausable: false }, willReportState: false,
+            name: { name: vacuum.name }, attributes: { pausable: false }, willReportState: false,
           },
         ],
       })
@@ -83,7 +84,7 @@ googleHome.post('/fulfillment', async (c) => {
       const light = ids.has(testLight.id) ? await readTestLight(c.env.DB).catch(() => null) : null
       const readings = new Map<string, object>([
         [testLight.id, light ? { status: 'SUCCESS', ...success(light.on) } : deviceError('hardError')],
-        [virtualVacuum.id, { status: 'SUCCESS', ...vacuumIdleState }],
+        [vacuum.id, { status: 'SUCCESS', ...vacuumIdleState }],
       ])
       return respond({
         devices: Object.fromEntries([...ids].map((id) => [
@@ -105,14 +106,19 @@ googleHome.post('/fulfillment', async (c) => {
       const commands = []
       for (const [id, steps] of executions) {
         const ids = [id]
-        if (id === virtualVacuum.id) {
+        if (id === vacuum.id) {
           const button = vacuumButton(steps)
           if (!button) {
             commands.push({ ids, ...deviceError('functionNotSupported') })
             continue
           }
-          const completed = await pressVacuumButton(c.env.DB, requestId, button, hash).catch(() => false)
-          commands.push(completed ? { ids, status: 'SUCCESS', states: vacuumIdleState } : { ids, ...deviceError('hardError') })
+          const result = await recordVacuumRequest(c.env.DB, requestId, button, hash).catch(() => 'rejected')
+          const action = button === 'dock' ? 'dock' : 'toggle'
+          logVacuumPublish(requestId, action, 'google_execute', result)
+          if (result === 'accepted') {
+            c.executionCtx.waitUntil(publishVacuumRequest(c.env, requestId, action))
+          }
+          commands.push(result === 'rejected' ? { ids, ...deviceError('hardError') } : { ids, status: 'SUCCESS', states: vacuumIdleState })
           continue
         }
         if (id !== testLight.id) {

@@ -61,6 +61,7 @@ app.get('*', (c) => c.req.path.startsWith('/api/')
 app.onError((_error, c) => c.json({ error: '服務暫時無法使用，請稍後再試。' }, 500))
 
 export { ReminderSchedule } from './reminders.ts'
+export { VacuumPublisher } from './vacuum-broker.ts'
 
 export default {
   fetch: app.fetch,

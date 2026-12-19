@@ -1,5 +1,5 @@
-export const virtualVacuum = {
-  id: 'virtual-vacuum',
+export const vacuum = {
+  id: 'vacuum',
   name: '掃地機',
 } as const
 

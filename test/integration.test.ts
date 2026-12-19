@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { unstable_startWorker } from 'wrangler'
 import type { TransactionPage, YearSummary } from '../shared/ledger.ts'
@@ -25,6 +26,7 @@ const environment = {
 const testPassword = 'test-only announcement password'
 const sessionKey = 'ab'.repeat(32)
 const googleSecret = randomBytes(32).toString('hex')
+const brokerToken = randomBytes(32).toString('hex')
 const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
 
 test('The transaction migration preserves old rows, price precision and issued IDs', async () => {
@@ -78,6 +80,7 @@ test('Worker protects assets and two administrators share announcements and expe
     'GOOGLE_HOME_PROJECT_ID=otter-test',
     'GOOGLE_HOME_CLIENT_ID=otter-client',
     'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
+    'BROKER_TOKEN=' + brokerToken,
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
@@ -98,10 +101,41 @@ test('Worker protects assets and two administrators share announcements and expe
   const entrypoint = join(directory, 'worker.ts')
   await writeFile(entrypoint, `
     export { ReminderSchedule } from ${JSON.stringify(resolve('worker/index.ts'))}
-    import worker from ${JSON.stringify(resolve('worker/index.ts'))}
+    import worker, { VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
     const pushCounts = { first: 0, second: 0 }
+    const broker = { mode: 'published', handshakes: [], frames: [], logs: [] }
+    const info = console.info.bind(console)
+    console.info = (entry, ...rest) => {
+      if (entry?.event === 'vacuum_control') broker.logs.push(entry)
+      info(entry, ...rest)
+    }
+    export class VacuumPublisher extends Publisher {
+      fixtures(mode) {
+        if (mode) broker.mode = mode
+        return broker
+      }
+    }
     const fetch = globalThis.fetch.bind(globalThis)
     globalThis.fetch = async (url, init) => {
+      if (url === 'https://broker.qqboxy.com/v1/ws') {
+        const headers = new Headers(init.headers)
+        const valid = headers.get('upgrade') === 'websocket' &&
+          headers.get('x-client-id') === 'cloud-otter' &&
+          headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
+        const mode = broker.mode
+        broker.handshakes.push({ valid, mode })
+        if (!valid || mode === 'reject') return new Response(null, { status: 401 })
+        const [client, server] = Object.values(new WebSocketPair())
+        server.accept()
+        server.addEventListener('message', ({ data }) => {
+          const frame = JSON.parse(data)
+          broker.frames.push(frame)
+          if (mode === 'published') server.send(JSON.stringify({ type: 'published', topic: frame.topic }))
+          if (mode === 'silent') server.send(JSON.stringify({ type: 'published', topic: 'other/topic' }))
+        })
+        server.send(JSON.stringify({ type: 'ready' }))
+        return new Response(null, { status: 101, webSocket: client })
+      }
       const recipient = url === ${JSON.stringify(testPushEndpoint)} ? 'first'
         : url === ${JSON.stringify(testPushEndpoint + '-second')} ? 'second' : null
       if (!recipient) return fetch(url, init)
@@ -124,6 +158,10 @@ test('Worker protects assets and two administrators share announcements and expe
         if (request.method === 'POST' && Object.hasOwn(fixtures, path)) {
           await env.DB.prepare(fixtures[path]).run()
           return new Response(null, { status: 204 })
+        }
+        if (path === '/__test/vacuum/broker') {
+          const mode = new URL(request.url).searchParams.get('mode')
+          return Response.json(await env.VACUUM_PUBLISHER.getByName('cloud-otter').fixtures(mode))
         }
         if (new URL(request.url).pathname === '/__test/push-counts') return Response.json(pushCounts)
         return worker.fetch(request, env, ctx)
@@ -253,7 +291,7 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.match(await (await status('/transaction/total', 200, second)).text(), favicon)
   assert.equal((await status('/api/sessions/current', 200, second).then((r) => r.json()) as { username: string }).username, 'test-two')
 
-  await t.test('Google Home links virtual devices and controls their shared D1 state', async () => {
+  await t.test('Google Home links devices, controls the light and publishes vacuum requests', async () => {
     const callback = 'https://oauth-redirect.googleusercontent.com/r/otter-test'
     const state = ' google+state&"<🙂\r\n'
     const authorize = '/oauth/authorize'
@@ -330,7 +368,7 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.ok(credentials.access_token && credentials.refresh_token)
 
     const light = { id: 'test-light' }
-    const vacuum = { id: 'virtual-vacuum' }
+    const vacuum = { id: 'vacuum' }
     const unknown = { id: '__proto__' }
     const fulfill = (intent: string, payload?: object, token: string | null = credentials.access_token, requestId = 'google-request') =>
       fetch(origin + '/fulfillment', {
@@ -406,8 +444,33 @@ test('Worker protects assets and two administrators share announcements and expe
         : { ids: [vacuum.id], status: 'ERROR', errorCode: 'functionNotSupported' },
       ] } })
     }
+    type BrokerSnapshot = {
+      handshakes: { valid: boolean; mode: string }[]
+      frames: object[]
+      logs: { requestId: string; result: string; reason?: string }[]
+    }
+    const brokerSnapshot = async (mode?: string): Promise<BrokerSnapshot> => {
+      const response = await request('/__test/vacuum/broker' + (mode ? '?mode=' + mode : ''))
+      assert.equal(response.status, 200)
+      return response.json()
+    }
+    const waitForBroker = async (requestId: string, result: string, reason?: string) => {
+      const deadline = Date.now() + 8_000
+      do {
+        const broker = await brokerSnapshot()
+        if (broker.logs.some((log) =>
+          log.requestId === requestId && log.result === result && log.reason === reason)) return broker
+        await delay(25)
+      } while (Date.now() < deadline)
+      assert.fail('Missing broker log for ' + requestId + ': ' + result)
+    }
+    const frame = (action: string) => ({ topic: 'vacuum/control/inTopic', payload: { requestId: 'vacuum', action } })
     await vacuumState(null)
-    await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
+    const concurrentReplays = await Promise.all([
+      executeVacuum('start-vacuum', startCleaning), executeVacuum('start-vacuum', startCleaning),
+    ])
+    for (const response of concurrentReplays) await vacuumResult('start-vacuum', response)
+    await waitForBroker('start-vacuum', 'published')
     await vacuumState('start')
     await vacuumResult('conflicting-buttons', await executeVacuum('conflicting-buttons', returnToDock, startCleaning), false)
     await vacuumState('start')
@@ -421,6 +484,30 @@ test('Worker protects assets and two administrators share announcements and expe
     await vacuumResult('dock-again', await executeVacuum('dock-again', returnToDock))
     await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', stopCleaning))
     await vacuumState('dock')
+    const published = await waitForBroker('dock-again', 'published')
+    assert.deepEqual(published.frames, [frame('toggle'), frame('dock'), frame('toggle'), frame('dock')])
+    assert.deepEqual(published.handshakes, Array.from({ length: 4 }, () => ({ valid: true, mode: 'published' })))
+
+    await brokerSnapshot('reject')
+    await vacuumResult('rejected-by-broker', await executeVacuum('rejected-by-broker', returnToDock))
+    await waitForBroker('rejected-by-broker', 'unconfirmed', 'handshake_rejected')
+    await brokerSnapshot('silent')
+    await vacuumResult('missing-receipt', await executeVacuum('missing-receipt', stopCleaning))
+    const attempted = await waitForBroker('missing-receipt', 'attempted')
+    assert.ok(!attempted.logs.some((log) => log.requestId === 'missing-receipt' && log.result === 'unconfirmed'))
+    await brokerSnapshot('published')
+    await vacuumResult('queued-dock', await executeVacuum('queued-dock', returnToDock))
+    assert.deepEqual((await brokerSnapshot()).frames, [...published.frames, frame('toggle')])
+    const timedOut = await waitForBroker('missing-receipt', 'unconfirmed', 'timeout')
+    assert.ok(!timedOut.logs.some((log) => log.requestId === 'missing-receipt' && log.result === 'published'))
+    const queued = await waitForBroker('queued-dock', 'published')
+    await vacuumResult('missing-receipt', await executeVacuum('missing-receipt', stopCleaning))
+    await vacuumState('dock')
+    assert.deepEqual(queued.frames, [...published.frames, frame('toggle'), frame('dock')])
+    assert.deepEqual((await brokerSnapshot()).handshakes, [
+      ...published.handshakes, { valid: true, mode: 'reject' }, { valid: true, mode: 'silent' },
+      { valid: true, mode: 'published' },
+    ])
 
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
     await expectError(await execute('true'), 'functionNotSupported')

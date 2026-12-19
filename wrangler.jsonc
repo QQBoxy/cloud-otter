@@ -25,12 +25,21 @@
     }
   ],
   "triggers": { "crons": ["* * * * *"] },
-  "durable_objects": { "bindings": [{ "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" }] },
-  "migrations": [{ "tag": "reminder-schedule-v1", "new_sqlite_classes": ["ReminderSchedule"] }],
+  "durable_objects": { "bindings": [
+    { "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" },
+    { "name": "VACUUM_PUBLISHER", "class_name": "VacuumPublisher" }
+  ] },
+  "migrations": [
+    { "tag": "reminder-schedule-v1", "new_sqlite_classes": ["ReminderSchedule"] },
+    { "tag": "vacuum-publisher-v1", "new_sqlite_classes": ["VacuumPublisher"] }
+  ],
   "env": {
     "production": {
       "vars": { "GOOGLE_HOME_PROJECT_ID": "cloud-otter" },
-      "durable_objects": { "bindings": [{ "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" }] },
+      "durable_objects": { "bindings": [
+        { "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" },
+        { "name": "VACUUM_PUBLISHER", "class_name": "VacuumPublisher" }
+      ] },
       "triggers": { "crons": ["* * * * *"] },
       "workers_dev": false,
       "preview_urls": false,
