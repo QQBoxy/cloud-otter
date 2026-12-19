@@ -67,7 +67,7 @@ async function authorize(c: Context<WorkerEnv>) {
 <title>連結 Google 帳戶 · 海獺盒子</title>
 <main>
   <h1>將海獺盒子帳戶連結至 Google</h1>
-  <p>同意後，Google 將獲准讀取與控制海獺盒子的測試燈與虛擬掃地機。</p>
+  <p>同意後，Google 將獲准讀取與控制海獺盒子的測試燈與掃地機。</p>
   <form method="post" action="${action}"><button type="submit">同意連結</button></form>
 </main>
 </html>`)

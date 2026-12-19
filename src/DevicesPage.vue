@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { testLight } from '../shared/test-light.ts'
-import { isVacuumButton, virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
+import { isVacuumButton, vacuum, type VacuumButton } from '../shared/vacuum.ts'
 
 const on = ref<boolean>()
 const lastButton = ref<VacuumButton | null>()
@@ -9,13 +9,11 @@ const error = ref('')
 const status = computed(() => error.value || (
   on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈'
 ))
-const vacuumStatus = computed(() => {
-  if (error.value) return error.value
+const vacuumRequest = computed(() => {
   switch (lastButton.value) {
-    case 'start': return '已按下「啟停」'
-    case 'dock': return '已按下「開始回充」'
-    case null: return '等待指令'
-    default: return '讀取中…'
+    case 'start': return '已請求啟停'
+    case 'dock': return '已請求回充'
+    default: return ''
   }
 })
 let timer: number | undefined
@@ -34,7 +32,7 @@ async function refresh() {
     } | null
     const button = data?.vacuum?.lastButton
     if (data?.light?.id !== testLight.id || typeof data.light.on !== 'boolean' ||
-      data.vacuum?.id !== virtualVacuum.id || (button !== null && !isVacuumButton(button))) {
+      data.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button))) {
       throw new Error('Invalid device state')
     }
     if (!controller.signal.aborted) {
@@ -93,8 +91,9 @@ onUnmounted(() => {
     <section class="device" aria-labelledby="vacuum-heading">
       <span class="vacuum" aria-hidden="true"></span>
       <div>
-        <h2 id="vacuum-heading">虛擬{{ virtualVacuum.name }}</h2>
-        <p role="status">{{ vacuumStatus }}</p>
+        <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
+        <p role="status">停止</p>
+        <p v-if="vacuumRequest">{{ vacuumRequest }}</p>
       </div>
     </section>
   </main>

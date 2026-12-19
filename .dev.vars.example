@@ -17,3 +17,6 @@ GOOGLE_HOME_CLIENT_ID=
 GOOGLE_HOME_CLIENT_SECRET=
 # 只在需要限制為單一測試帳號的環境填寫。
 GOOGLE_HOME_TEST_USERNAME=
+
+# 掃地機使用 otter-broker 的 Worker Secret。只在需要連線的後端環境設定。
+BROKER_TOKEN=

@@ -1,6 +1,6 @@
 import { index, integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core'
 import { frequencies, reminderAudiences } from '../shared/reminders.ts'
-import { vacuumButtons } from '../shared/virtual-vacuum.ts'
+import { vacuumButtons } from '../shared/vacuum.ts'
 
 export const sessionTable = sqliteTable('sessions', {
   tokenHash: text('token_hash').primaryKey(),
