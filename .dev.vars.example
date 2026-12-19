@@ -18,6 +18,6 @@ GOOGLE_HOME_CLIENT_SECRET=
 # 只在需要限制為單一測試帳號的環境填寫。
 GOOGLE_HOME_TEST_USERNAME=
 
-# 掃地機的 broker 端點與憑證。正式站將這兩個值設為 Worker Secrets。
+# 正式站在 Cloudflare 後台設定 BROKER_URL，並把 BROKER_TOKEN 設為 Secret。
 BROKER_URL=
 BROKER_TOKEN=
