@@ -11,13 +11,13 @@ SESSION_KEY=
 VAPID_PUBLIC_KEY=
 VAPID_PRIVATE_KEY=
 
-# Google Home Cloud-to-cloud。
+# Google Home Cloud-to-cloud。正式站使用 Cloudflare Worker Secrets。
 GOOGLE_HOME_PROJECT_ID=
 GOOGLE_HOME_CLIENT_ID=
 GOOGLE_HOME_CLIENT_SECRET=
 # 只在需要限制為單一測試帳號的環境填寫。
 GOOGLE_HOME_TEST_USERNAME=
 
-# 正式站在 Cloudflare 後台設定 BROKER_URL，並把 BROKER_TOKEN 設為 Secret。
+# 正式站在 Cloudflare 後台將 BROKER_URL 與 BROKER_TOKEN 設為 Worker Secrets。
 BROKER_URL=
 BROKER_TOKEN=
