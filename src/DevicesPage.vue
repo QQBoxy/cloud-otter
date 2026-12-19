@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { ElButton } from 'element-plus'
+import 'element-plus/es/components/button/style/css'
 import { testLight } from '../shared/test-light.ts'
 import { isVacuumButton, virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
+import { ApiError, request } from './request'
 
 const on = ref<boolean>()
 const lastButton = ref<VacuumButton | null>()
 const error = ref('')
+const controlError = ref('')
+const activeControl = ref<string>()
 const status = computed(() => error.value || (
   on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈'
 ))
@@ -23,7 +28,7 @@ let pending: AbortController | undefined
 let mounted = false
 
 async function refresh() {
-  if (!mounted || document.hidden || pending) return
+  if (!mounted || document.hidden || pending || activeControl.value) return
   const controller = new AbortController()
   pending = controller
   try {
@@ -62,6 +67,25 @@ function stop() {
   pending?.abort()
 }
 
+async function control(label: string, path: string, method: 'PATCH' | 'POST', body: object) {
+  if (activeControl.value) return
+  activeControl.value = label
+  controlError.value = ''
+  stop()
+  try {
+    await request(path, method, body)
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 401) {
+      window.location.replace('/login')
+      return
+    }
+    controlError.value = cause instanceof Error ? cause.message : '目前無法控制裝置。'
+  } finally {
+    activeControl.value = undefined
+    void refresh()
+  }
+}
+
 function visibilityChanged() {
   if (document.hidden) stop()
   else void refresh()
@@ -83,11 +107,18 @@ onUnmounted(() => {
 <template>
   <main class="page">
     <h1>裝置</h1>
+    <p v-if="controlError" role="alert">{{ controlError }}</p>
     <section class="device" aria-labelledby="test-light-heading">
       <span v-if="on !== undefined" class="bulb" :class="{ lit: on }" aria-hidden="true"></span>
       <div>
         <h2 id="test-light-heading">{{ testLight.name }}</h2>
         <p role="status">{{ status }}</p>
+        <div class="device-actions">
+          <ElButton :disabled="!!activeControl" :loading="activeControl === '開燈'"
+            @click="control('開燈', testLight.path, 'PATCH', { on: true })">開燈</ElButton>
+          <ElButton :disabled="!!activeControl" :loading="activeControl === '關燈'"
+            @click="control('關燈', testLight.path, 'PATCH', { on: false })">關燈</ElButton>
+        </div>
       </div>
     </section>
     <section class="device" aria-labelledby="vacuum-heading">
@@ -112,6 +143,17 @@ onUnmounted(() => {
 
 .device h2,
 .device p {
+  margin: 0;
+}
+
+.device-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.device-actions :deep(.el-button) {
   margin: 0;
 }
 

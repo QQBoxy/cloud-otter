@@ -3,7 +3,7 @@ import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
 import { testLight } from '../shared/test-light.ts'
 import { virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
-import type { WorkerEnv } from './http.ts'
+import { jsonObject, type WorkerEnv } from './http.ts'
 import { googleAccessTable, testLightTable, vacuumButtonTable } from './schema.ts'
 
 export const devices = new Hono<WorkerEnv>()
@@ -15,7 +15,7 @@ export async function readTestLight(database: D1Database) {
   return light
 }
 
-export function writeTestLight(database: D1Database, on: boolean, authorized: SQL) {
+export function writeTestLight(database: D1Database, on: boolean, authorized?: SQL) {
   return drizzle(database).update(testLightTable).set({ on })
     .where(and(eq(testLightTable.id, testLight.id), authorized))
     .returning({ on: testLightTable.on }).get()
@@ -49,3 +49,10 @@ devices.get('/api/devices', async (c) => {
 })
 
 devices.get(testLight.path, async (c) => c.json(await readTestLight(c.env.DB)))
+
+devices.patch(testLight.path, async (c) => {
+  const { on } = await jsonObject(c)
+  if (typeof on !== 'boolean') return c.json({ error: '請選擇開燈或關燈。' }, 400)
+  const light = await writeTestLight(c.env.DB, on)
+  return light ? c.json({ id: testLight.id, ...light }) : c.json({ error: '找不到測試燈。' }, 404)
+})

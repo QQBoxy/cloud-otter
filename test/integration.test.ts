@@ -366,6 +366,15 @@ test('Worker protects assets and two administrators share announcements and expe
         ['__proto__']: { online: false, status: 'ERROR', errorCode: 'deviceNotFound' },
       } } })
     }
+    const lightPath = '/api/devices/test-light'
+    assert.equal((await request(lightPath, 'PATCH', undefined, { on: true })).status, 401)
+    assert.equal((await request(lightPath, 'PATCH', first, { on: true }, 'https://example.invalid')).status, 403)
+    assert.equal((await request(lightPath, 'PATCH', first, { on: 'true' })).status, 400)
+    const webLight = await request(lightPath, 'PATCH', second, { on: true })
+    assert.equal(webLight.status, 200)
+    assert.deepEqual(await webLight.json(), { id: light.id, on: true })
+    await lamp(true)
+    await query(true)
     for (const on of [true, true, false]) {
       const response = await execute(on)
       assert.equal(response.status, 200)
