@@ -79,7 +79,7 @@ export class VacuumPublisher extends DurableObject<Bindings> {
             sent = true
             log('attempted')
             try {
-              connection.send(JSON.stringify({ topic, payload: { requestId: 'vacuum', action } }))
+              connection.send(JSON.stringify({ topic, payload: { action } }))
             } catch {
               resolve('send_failed')
             }
