@@ -6,7 +6,6 @@ type Bindings = WorkerEnv['Bindings']
 
 const clientId = 'cloud-otter'
 const topic = 'vacuum/control/inTopic'
-const brokerUrl = 'https://broker.qqboxy.com/v1/ws'
 const publishTimeoutMs = 5_000
 const queueTimeoutMs = 20_000
 
@@ -40,6 +39,12 @@ export class VacuumPublisher extends DurableObject<Bindings> {
       log('unconfirmed', 'missing_token')
       return
     }
+    const url = URL.parse(this.env.BROKER_URL ?? '')
+    if (!url || (url.protocol !== 'wss:' && url.protocol !== 'https:') || url.username || url.password) {
+      log('unconfirmed', 'invalid_broker_url')
+      return
+    }
+    url.protocol = 'https:'
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
       log('unconfirmed', 'queue_timeout')
@@ -50,7 +55,7 @@ export class VacuumPublisher extends DurableObject<Bindings> {
     const timeout = setTimeout(() => controller.abort(), Math.min(remaining, publishTimeoutMs))
     let socket: WebSocket | null = null
     try {
-      const upgrade = await fetch(brokerUrl, {
+      const upgrade = await fetch(url.href, {
         headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + token, 'X-Client-ID': clientId },
         redirect: 'error',
         signal,

@@ -20,6 +20,7 @@ export type WorkerEnv = {
     GOOGLE_HOME_CLIENT_ID?: string
     GOOGLE_HOME_CLIENT_SECRET?: string
     GOOGLE_HOME_TEST_USERNAME?: string
+    BROKER_URL?: string
     BROKER_TOKEN?: string
     VAPID_PUBLIC_KEY?: string
     VAPID_PRIVATE_KEY?: string
