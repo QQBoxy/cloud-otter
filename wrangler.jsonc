@@ -2,7 +2,6 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "cloud-otter",
   "main": "worker/index.ts",
-  "keep_vars": true,
   "compatibility_date": "2026-11-08",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {
@@ -36,7 +35,6 @@
   ],
   "env": {
     "production": {
-      "vars": { "GOOGLE_HOME_PROJECT_ID": "cloud-otter" },
       "durable_objects": { "bindings": [
         { "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" },
         { "name": "VACUUM_PUBLISHER", "class_name": "VacuumPublisher" }
