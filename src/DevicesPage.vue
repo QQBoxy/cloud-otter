@@ -17,8 +17,8 @@ const status = computed(() => error.value || (
 const vacuumStatus = computed(() => {
   if (error.value) return error.value
   switch (lastButton.value) {
-    case 'start': return 'Broker 已接受「啟停」'
-    case 'dock': return 'Broker 已接受「開始回充」'
+    case 'start': return '已送出「啟停」按鍵訊號'
+    case 'dock': return '已送出「開始回充」按鍵訊號'
     case null: return '等待指令'
     default: return '讀取中…'
   }

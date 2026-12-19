@@ -6,7 +6,7 @@ import { virtualVacuum, type VacuumButton } from '../shared/virtual-vacuum.ts'
 import { pressVacuumButton, readTestLight, writeTestLight } from './devices.ts'
 import { googleBearerHash, googleConfig } from './google-oauth.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
-import { roborockConfig } from './roborock.ts'
+import { validBrokerToken } from './roborock.ts'
 import { googleAccessTable, googleLinkTable } from './schema.ts'
 
 export const googleHome = new Hono<WorkerEnv>()
@@ -84,7 +84,7 @@ googleHome.post('/fulfillment', async (c) => {
       const light = ids.has(testLight.id) ? await readTestLight(c.env.DB).catch(() => null) : null
       const readings = new Map<string, object>([
         [testLight.id, light ? { status: 'SUCCESS', ...success(light.on) } : deviceError('hardError')],
-        [virtualVacuum.id, roborockConfig(c.env)
+        [virtualVacuum.id, validBrokerToken(c.env.BROKER_TOKEN)
           ? { status: 'SUCCESS', ...vacuumIdleState } : { status: 'OFFLINE' }],
       ])
       return respond({
@@ -113,7 +113,8 @@ googleHome.post('/fulfillment', async (c) => {
             commands.push({ ids, ...deviceError('functionNotSupported') })
             continue
           }
-          const completed = await pressVacuumButton(c.env, button, { requestId, tokenHash: hash }).catch(() => 'unconfirmed') === 'accepted'
+          const result = await pressVacuumButton(c.env, button, { requestId, tokenHash: hash }).catch(() => 'unconfirmed')
+          const completed = result === 'pressed'
           commands.push(completed ? { ids, status: 'SUCCESS', states: vacuumIdleState } : { ids, ...deviceError('hardError') })
           continue
         }

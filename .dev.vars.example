@@ -20,5 +20,3 @@ GOOGLE_HOME_TEST_USERNAME=
 
 # Otter Broker 共用憑證。正式環境用 Worker Secret 儲存。
 BROKER_TOKEN=
-# 填入控制器實際使用的訊息，格式為 {"start":{"topic":"...","payload":...},"dock":{"topic":"...","payload":...}}。
-ROBOROCK_BROKER_COMMANDS=

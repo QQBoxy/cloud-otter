@@ -26,9 +26,11 @@ const testPassword = 'test-only announcement password'
 const sessionKey = 'ab'.repeat(32)
 const googleSecret = randomBytes(32).toString('hex')
 const brokerToken = 'fixture-broker-not-for-deployment'
+const vacuumInputTopic = 'vacuum/control/inTopic'
+const vacuumOutputTopic = 'vacuum/control/outTopic'
 const vacuumCommands = {
-  start: { topic: 'tests/vacuum/buttons', payload: { button: 'start' } },
-  dock: { topic: 'tests/vacuum/buttons', payload: { button: 'dock' } },
+  start: { topic: vacuumInputTopic, payload: { requestId: 'vacuum', action: 'toggle' } },
+  dock: { topic: vacuumInputTopic, payload: { requestId: 'vacuum', action: 'dock' } },
 }
 const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
 
@@ -84,7 +86,6 @@ test('Worker protects assets and two administrators share announcements and expe
     'GOOGLE_HOME_CLIENT_ID=otter-client',
     'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
     'BROKER_TOKEN=' + brokerToken,
-    "ROBOROCK_BROKER_COMMANDS='" + JSON.stringify(vacuumCommands) + "'",
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
@@ -109,24 +110,45 @@ test('Worker protects assets and two administrators share announcements and expe
     import worker from ${JSON.stringify(resolve('worker/index.ts'))}
     const pushCounts = { first: 0, second: 0 }
     const brokerPublications = []
-    let rejectBrokerPublication = false
+    let dropControllerReply = false
+    let deliveryId = 0
     const fetch = globalThis.fetch.bind(globalThis)
     globalThis.fetch = async (url, init) => {
       if (url === 'https://broker.qqboxy.com/v1/ws') {
         const headers = new Headers(init.headers)
         if (headers.get('Authorization') !== ${JSON.stringify(`Bearer ${brokerToken}`)} ||
-            headers.get('Upgrade') !== 'websocket' || !headers.get('X-Client-ID') || init.redirect !== 'error') {
+            headers.get('Upgrade') !== 'websocket' || headers.get('X-Client-ID') !== 'cloud-otter-vacuum' || init.redirect !== 'error') {
           return new Response(null, { status: 401 })
         }
         const { 0: client, 1: server } = new WebSocketPair()
+        const inputTopic = ${JSON.stringify(vacuumInputTopic)}
+        const outputTopic = ${JSON.stringify(vacuumOutputTopic)}
+        let reset = false
+        let subscribed = false
+        const send = (frame) => server.send(JSON.stringify(frame))
         server.accept()
         server.addEventListener('message', ({ data }) => {
           const frame = JSON.parse(data)
-          brokerPublications.push(frame)
-          server.send(JSON.stringify(rejectBrokerPublication
-            ? { type: 'error', error: 'buffer_full' } : { type: 'published', topic: frame.topic }))
+          if (frame.type === 'unsubscribe' && frame.topic === outputTopic) {
+            reset = true
+            send({ type: 'unsubscribed', topic: outputTopic })
+          } else if (frame.type === 'subscribe' && frame.topic === outputTopic && reset) {
+            subscribed = true
+            send({ type: 'subscribed', topic: outputTopic })
+          } else if (subscribed && frame.topic === inputTopic) {
+            brokerPublications.push(frame)
+            send({ type: 'published', topic: inputTopic })
+            if (dropControllerReply) {
+              server.close(1000)
+              return
+            }
+            send({ type: 'message', topic: outputTopic, deliveryId: ++deliveryId,
+              payload: { ...frame.payload, requestId: 'another-controller', result: 'pressed' } })
+            send({ type: 'message', topic: outputTopic, deliveryId: ++deliveryId,
+              payload: { ...frame.payload, result: 'pressed' } })
+          }
         })
-        server.send(JSON.stringify({ type: 'ready' }))
+        send({ type: 'ready' })
         return new Response(null, { status: 101, webSocket: client })
       }
       const recipient = url === ${JSON.stringify(testPushEndpoint)} ? 'first'
@@ -154,8 +176,8 @@ test('Worker protects assets and two administrators share announcements and expe
         }
         if (new URL(request.url).pathname === '/__test/push-counts') return Response.json(pushCounts)
         if (path === '/__test/broker-publications') return Response.json(brokerPublications)
-        if (path === '/__test/reject-broker-publications' && request.method === 'POST') {
-          rejectBrokerPublication = true
+        if (path === '/__test/drop-controller-reply' && request.method === 'POST') {
+          dropControllerReply = true
           return new Response(null, { status: 204 })
         }
         return worker.fetch(request, env, ctx)
@@ -481,8 +503,11 @@ test('Worker protects assets and two administrators share announcements and expe
       vacuumCommands.start, vacuumCommands.dock, vacuumCommands.start,
       vacuumCommands.dock, vacuumCommands.start, vacuumCommands.dock,
     ])
-    assert.equal((await request('/__test/reject-broker-publications', 'POST')).status, 204)
-    assert.equal((await request(presses, 'POST', first, { button: 'start' })).status, 502)
+    assert.equal((await request('/__test/drop-controller-reply', 'POST')).status, 204)
+    assert.equal((await request(presses, 'POST', first, { button: 'start' })).status, 504)
+    assert.equal((await request(presses, 'POST', second, { button: 'start' })).status, 409)
+    const publications = await (await request('/__test/broker-publications')).json() as object[]
+    assert.equal(publications.length, 7)
     await vacuumState('dock')
 
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
