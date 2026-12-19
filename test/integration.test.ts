@@ -80,6 +80,7 @@ test('Worker protects assets and two administrators share announcements and expe
     'GOOGLE_HOME_PROJECT_ID=otter-test',
     'GOOGLE_HOME_CLIENT_ID=otter-client',
     'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
+    'BROKER_URL=wss://broker-test.invalid/v1/ws',
     'BROKER_TOKEN=' + brokerToken,
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
@@ -117,9 +118,9 @@ test('Worker protects assets and two administrators share announcements and expe
     }
     const fetch = globalThis.fetch.bind(globalThis)
     globalThis.fetch = async (url, init) => {
-      if (url === 'https://broker.qqboxy.com/v1/ws') {
-        const headers = new Headers(init.headers)
-        const valid = headers.get('upgrade') === 'websocket' &&
+      const headers = new Headers(init?.headers)
+      if (headers.get('upgrade') === 'websocket') {
+        const valid = url === 'https://broker-test.invalid/v1/ws' &&
           headers.get('x-client-id') === 'cloud-otter' &&
           headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
         const mode = broker.mode
@@ -139,7 +140,6 @@ test('Worker protects assets and two administrators share announcements and expe
       const recipient = url === ${JSON.stringify(testPushEndpoint)} ? 'first'
         : url === ${JSON.stringify(testPushEndpoint + '-second')} ? 'second' : null
       if (!recipient) return fetch(url, init)
-      const headers = new Headers(init.headers)
       const valid = init.method === 'POST' && init.redirect === 'manual' && init.body.byteLength > 16 &&
         headers.get('content-encoding') === 'aes128gcm' && headers.get('authorization')?.startsWith('vapid t=')
       if (valid) pushCounts[recipient]++
