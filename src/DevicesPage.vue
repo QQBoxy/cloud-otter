@@ -155,7 +155,7 @@ onUnmounted(() => {
         @click="toggleFanPower"
       >
         <span class="fan-icon" aria-hidden="true">
-          <img v-if="fanOn !== undefined" :src="fanOn ? fanOnIcon : fanOffIcon" alt="" width="32" height="32">
+          <img :src="fanOn === false ? fanOffIcon : fanOnIcon" alt="" width="32" height="32">
         </span>
         <span class="fan-details">
           <span id="fan-name">{{ fan.name }}</span>
@@ -238,6 +238,10 @@ onUnmounted(() => {
 .fan-icon {
   display: grid;
   place-items: center;
+}
+
+.fan-card:not([aria-pressed]) .fan-icon {
+  opacity: 0.55;
 }
 
 .fan-details {
