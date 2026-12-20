@@ -9,6 +9,7 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import { unstable_startWorker } from 'wrangler'
+import { fan as fanDevice } from '../shared/fan.ts'
 import type { TransactionPage, YearSummary } from '../shared/ledger.ts'
 import { familyMenuPage } from '../shared/pages.ts'
 import { pushSubscriptionId, type Reminder } from '../shared/reminders.ts'
@@ -105,7 +106,7 @@ test('Worker protects assets and two administrators share announcements and expe
     import worker, { FanBroker as Fan, VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
     const pushCounts = { first: 0, second: 0 }
     const broker = { mode: 'published', handshakes: [], frames: [], logs: [] }
-    const fanBroker = { frames: [], reports: true, logs: [] }
+    const fanBroker = { frames: [], reports: true, reject: false, logs: [] }
     let fanSocket
     let fanDeliveryId = 0
     const fanInTopic = 'duckfan/power/inTopic'
@@ -132,6 +133,8 @@ test('Worker protects assets and two administrators share announcements and expe
         if (mode === 'logs') return fanBroker.logs
         if (mode === 'start') await this.start()
         if (mode === 'silent') fanBroker.reports = false
+        if (mode === 'reporting') fanBroker.reports = true
+        if (mode === 'reject') fanBroker.reject = true
         if (mode === 'query-published') fanPublished(fanSocket)
         if (mode === 'duplicate-subscription') fanSubscribed(fanSocket, fanOutTopic)
         if (mode === 'invalid') fanReport({ type: 'powerState', value: '1' })
@@ -156,6 +159,7 @@ test('Worker protects assets and two administrators share announcements and expe
           headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
         const clientId = headers.get('x-client-id')
         if (authenticated && clientId === 'cloud-otter-fan') {
+          if (fanBroker.reject) return new Response(null, { status: 503 })
           const [client, server] = Object.values(new WebSocketPair())
           fanSocket = server
           server.accept()
@@ -729,6 +733,39 @@ test('Worker protects assets and two administrators share announcements and expe
       assert.deepEqual(await reconnected.next(), snapshot(false, 'start', true))
     } finally {
       reconnected.close()
+    }
+
+    const powerPath = fanDevice.powerPath
+    const setWebFanPower = (on: boolean) => request(powerPath, 'PUT', second, { on })
+    const webEvents = await openDeviceEvents(second)
+    try {
+      assert.deepEqual(await webEvents.next(), snapshot(false, 'start', true))
+      const beforeWebControl = await fanFrames()
+      assert.equal((await request(powerPath, 'PUT', undefined, { on: false })).status, 401)
+      assert.equal((await request(powerPath, 'PUT', second, { on: false }, 'https://other.invalid')).status, 403)
+      assert.equal((await request(powerPath, 'PUT', second, { on: 'false' })).status, 400)
+      assert.deepEqual(await fanFrames(), beforeWebControl)
+
+      await fanFrames('reporting')
+      for (const on of [false, true]) {
+        const response = await setWebFanPower(on)
+        assert.equal(response.status, 204, await response.text())
+        assert.deepEqual(await webEvents.next(), snapshot(false, 'start', on))
+        assert.deepEqual(await queryFan(), fanState(on))
+      }
+
+      await fanFrames('silent')
+      assert.equal((await setWebFanPower(false)).status, 202)
+      assert.deepEqual(await queryFan(), fanState(true))
+      await fanFrames('manual-off')
+      assert.deepEqual(await webEvents.next(), snapshot(false, 'start', false))
+
+      await fanFrames('reject')
+      await fanFrames('close')
+      assert.deepEqual(await webEvents.next(), snapshot(false, 'start', null))
+      assert.equal((await setWebFanPower(true)).status, 503)
+    } finally {
+      webEvents.close()
     }
 
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
