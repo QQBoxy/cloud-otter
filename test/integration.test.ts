@@ -108,8 +108,12 @@ test('Worker protects assets and two administrators share announcements and expe
     const fanBroker = { frames: [], reports: true }
     let fanSocket
     let fanDeliveryId = 0
-    const fanReport = (value, topic = 'duckfan/power/outTopic') => fanSocket.send(JSON.stringify({
-      type: 'message', topic, payload: { value }, deliveryId: ++fanDeliveryId,
+    const fanInTopic = 'duckfan/power/inTopic'
+    const fanOutTopic = 'duckfan/power/outTopic'
+    const fanPublished = (socket) => socket.send(JSON.stringify({ type: 'published', topic: fanInTopic }))
+    const fanSubscribed = (socket, topic) => socket.send(JSON.stringify({ type: 'subscribed', topic }))
+    const fanReport = (payload, topic = fanOutTopic, deliveryId = ++fanDeliveryId) => fanSocket.send(JSON.stringify({
+      type: 'message', topic, payload, deliveryId,
     }))
     const info = console.info.bind(console)
     console.info = (entry, ...rest) => {
@@ -126,10 +130,18 @@ test('Worker protects assets and two administrators share announcements and expe
       async fixtures(mode) {
         if (mode === 'start') await this.start()
         if (mode === 'silent') fanBroker.reports = false
-        if (mode === 'invalid') fanReport('1')
-        if (mode === 'wrong-topic') fanReport(1, 'other/power/outTopic')
-        if (mode === 'manual-on') fanReport(1)
-        if (mode === 'manual-off') fanReport(0)
+        if (mode === 'query-published') fanPublished(fanSocket)
+        if (mode === 'duplicate-subscription') fanSubscribed(fanSocket, fanOutTopic)
+        if (mode === 'invalid') fanReport({ type: 'powerState', value: '1' })
+        if (mode === 'wrong-topic') fanReport({ type: 'powerState', value: 1 }, 'other/power/outTopic')
+        if (mode === 'invalid-delivery') {
+          for (const id of [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+            fanReport({ type: 'powerState', value: 1 }, fanOutTopic, id)
+          }
+        }
+        if (mode === 'state-on') fanReport({ type: 'powerState', value: 1 })
+        if (mode === 'state-off') fanReport({ type: 'powerState', value: 0 })
+        if (mode === 'manual-off') fanReport({ value: 0 })
         if (mode === 'close') fanSocket.close(1000)
         return fanBroker.frames
       }
@@ -148,10 +160,13 @@ test('Worker protects assets and two administrators share announcements and expe
           server.addEventListener('message', ({ data }) => {
             const frame = JSON.parse(data)
             fanBroker.frames.push(frame)
-            if (frame.type === 'subscribe') server.send(JSON.stringify({ type: 'subscribed', topic: frame.topic }))
-            if (frame.topic === 'duckfan/power/inTopic') {
-              server.send(JSON.stringify({ type: 'published', topic: frame.topic }))
-              if (fanBroker.reports) fanReport(frame.payload.value)
+            if (frame.type === 'subscribe') {
+              fanSubscribed(server, frame.topic)
+              fanSubscribed(server, frame.topic)
+            }
+            if (frame.topic === fanInTopic && frame.payload.type !== 'getPower') {
+              fanPublished(server)
+              if (fanBroker.reports) fanReport({ value: frame.payload.value })
             }
           })
           server.send(JSON.stringify({ type: 'ready' }))
@@ -574,7 +589,12 @@ test('Worker protects assets and two administrators share announcements and expe
       return (await response.json() as { payload: { commands: object[] } }).payload.commands[0]
     }
     const fanState = (on: boolean) => ({ on, online: true, status: 'SUCCESS' })
+    const inTopic = 'duckfan/power/inTopic'
     const outTopic = 'duckfan/power/outTopic'
+    const subscribe = { type: 'subscribe', topic: outTopic }
+    const getPower = { topic: inTopic, payload: { type: 'getPower' } }
+    const setPower = (value: 0 | 1) => ({ topic: inTopic, payload: { value } })
+    const ack = (deliveryId: number) => ({ type: 'ack', topic: outTopic, deliveryId })
     const offline = { online: false, status: 'OFFLINE' }
     const waitForFan = async (expected: object) => {
       for (let attempt = 0; attempt < 20; attempt++) {
@@ -584,28 +604,43 @@ test('Worker protects assets and two administrators share announcements and expe
       }
       assert.deepEqual(await queryFan(), expected)
     }
-    await fanFrames('start')
+    const waitForFanFrames = async (expected: object[]) => {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const frames = await fanFrames()
+        if (frames.length >= expected.length) return assert.deepEqual(frames, expected)
+        await delay(25)
+      }
+      assert.deepEqual(await fanFrames(), expected)
+    }
+    const initialFanFrames = [subscribe, getPower]
+    const started = fanFrames('start')
+    await waitForFanFrames(initialFanFrames)
     assert.deepEqual(await queryFan(), offline)
+    await fanFrames('state-off')
+    await waitForFan(fanState(false))
+    await waitForFanFrames([...initialFanFrames, ack(1)])
+    await fanFrames('query-published')
+    await started
+    await fanFrames('duplicate-subscription')
     assert.deepEqual(await executeFan('true'), { ids: [fan.id], status: 'ERROR', errorCode: 'functionNotSupported' })
     for (const on of [true, false]) {
       assert.deepEqual(await executeFan(on), { ids: [fan.id], status: 'SUCCESS', states: { on, online: true } })
       assert.deepEqual(await queryFan(), fanState(on))
     }
-    assert.deepEqual(await fanFrames(), [
-      { type: 'subscribe', topic: outTopic },
-      { topic: 'duckfan/power/inTopic', payload: { value: 1 } },
-      { type: 'ack', topic: outTopic, deliveryId: 1 },
-      { topic: 'duckfan/power/inTopic', payload: { value: 0 } },
-      { type: 'ack', topic: outTopic, deliveryId: 2 },
-    ])
+    const confirmedFanFrames = [...initialFanFrames, ack(1), setPower(1), ack(2), setPower(0), ack(3)]
+    await waitForFanFrames(confirmedFanFrames)
     await fanFrames('invalid')
     await fanFrames('wrong-topic')
+    await fanFrames('invalid-delivery')
     assert.deepEqual(await queryFan(), fanState(false))
     await fanFrames('silent')
-    assert.deepEqual(await executeFan(true), { ids: [fan.id], status: 'PENDING' })
-    assert.deepEqual(await queryFan(), fanState(false))
-    await fanFrames('manual-on')
+    const pending = executeFan(true)
+    const pendingFanFrames = [...confirmedFanFrames, ack(4), setPower(1)]
+    await waitForFanFrames(pendingFanFrames)
+    await fanFrames('state-on')
     await waitForFan(fanState(true))
+    await waitForFanFrames([...pendingFanFrames, ack(6)])
+    assert.deepEqual(await pending, { ids: [fan.id], status: 'PENDING' })
     const appDevices = await (await status('/api/devices', 200, second)).json() as { fan: object }
     assert.deepEqual(appDevices.fan, { ...fan, on: true })
     const eventsPath = '/api/devices/events'
@@ -655,14 +690,26 @@ test('Worker protects assets and two administrators share announcements and expe
       events.close()
     }
 
+    const reconnecting = fanFrames('start')
+    const reconnectFanFrames = [...pendingFanFrames, ack(6), subscribe, getPower]
+    await waitForFanFrames(reconnectFanFrames)
+    const queuedFanCommand = executeFan(false)
+    await delay(50)
+    assert.deepEqual(await fanFrames(), reconnectFanFrames)
+    await fanFrames('query-published')
+    await reconnecting
+    await waitForFanFrames([...reconnectFanFrames, setPower(0)])
+    await fanFrames('manual-off')
+    assert.deepEqual(await queuedFanCommand, { ids: [fan.id], status: 'SUCCESS', states: { on: false, online: true } })
+    await waitForFanFrames([...reconnectFanFrames, setPower(0), ack(7)])
+
     // State can change while no browser is listening. A new stream starts with the latest snapshot.
-    await fanFrames('start')
     assert.equal((await execute(false)).status, 200)
     const reconnected = await openDeviceEvents(second)
     try {
-      assert.deepEqual(await reconnected.next(), snapshot(false, 'start', true))
-      await fanFrames('manual-off')
       assert.deepEqual(await reconnected.next(), snapshot(false, 'start', false))
+      await fanFrames('state-on')
+      assert.deepEqual(await reconnected.next(), snapshot(false, 'start', true))
     } finally {
       reconnected.close()
     }

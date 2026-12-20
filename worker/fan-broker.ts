@@ -7,6 +7,7 @@ import { readActiveSession } from './sessions.ts'
 
 type Bindings = WorkerEnv['Bindings']
 type Power = 0 | 1
+type PowerReport = { type?: unknown; value?: unknown }
 type CommandResult = 'confirmed' | 'published' | 'unavailable'
 
 const clientId = 'cloud-otter-fan'
@@ -70,8 +71,10 @@ export class FanBroker extends DurableObject<Bindings> {
   }
 
   private ensureConnection(): Promise<WebSocket | null> {
+    // The subscribed socket can receive reports while its query receipt is still pending.
+    if (this.connecting) return this.connecting
     if (this.socket?.readyState === WebSocket.OPEN) return Promise.resolve(this.socket)
-    this.connecting ??= this.subscribe().finally(() => { this.connecting = undefined })
+    this.connecting = this.subscribe().finally(() => { this.connecting = undefined })
     return this.connecting
   }
 
@@ -87,6 +90,7 @@ export class FanBroker extends DurableObject<Bindings> {
       if (!socket) return null
       const connection = socket
       return await new Promise<WebSocket | null>((resolve) => {
+        let awaitingQueryReceipt = false
         const disconnect = () => {
           this.disconnect(connection)
           resolve(null)
@@ -96,7 +100,7 @@ export class FanBroker extends DurableObject<Bindings> {
         connection.addEventListener('error', disconnect, { once: true })
         connection.addEventListener('message', ({ data }) => {
           if (typeof data !== 'string' || connection.readyState !== WebSocket.OPEN) return
-          let frame: { type?: unknown; topic?: unknown; payload?: { value?: unknown }; deliveryId?: unknown } | null
+          let frame: { type?: unknown; topic?: unknown; payload?: PowerReport; deliveryId?: unknown } | null
           try {
             frame = JSON.parse(data)
           } catch {
@@ -107,16 +111,25 @@ export class FanBroker extends DurableObject<Bindings> {
             if (frame.type === 'ready' && this.socket !== connection) {
               connection.send(JSON.stringify({ type: 'subscribe', topic: outTopic }))
             } else if (frame.type === 'subscribed' && frame.topic === outTopic) {
+              if (this.socket === connection) return
               this.socket = connection
+              awaitingQueryReceipt = true
+              connection.send(JSON.stringify({ topic: inTopic, payload: { type: 'getPower' } }))
               this.deviceStateChanged()
-              resolve(connection)
             } else if (frame.type === 'error') {
               disconnect()
             } else if (this.socket === connection) {
-              if (frame.type === 'published' && frame.topic === inTopic) this.command?.published()
+              if (frame.type === 'published' && frame.topic === inTopic) {
+                if (awaitingQueryReceipt) {
+                  awaitingQueryReceipt = false
+                  resolve(connection)
+                } else {
+                  this.command?.published()
+                }
+              }
               if (frame.type === 'message' && frame.topic === outTopic &&
                 typeof frame.deliveryId === 'number' && Number.isSafeInteger(frame.deliveryId) && frame.deliveryId > 0) {
-                this.ctx.waitUntil(this.recordState(connection, frame.payload?.value, frame.deliveryId).catch(disconnect))
+                this.ctx.waitUntil(this.recordState(connection, frame.payload, frame.deliveryId).catch(disconnect))
               }
             }
           } catch {
@@ -143,12 +156,13 @@ export class FanBroker extends DurableObject<Bindings> {
     if (socket.readyState === WebSocket.OPEN) socket.close(1000)
   }
 
-  private async recordState(socket: WebSocket, value: unknown, deliveryId: number) {
+  private async recordState(socket: WebSocket, payload: PowerReport | undefined, deliveryId: number) {
+    const value = payload?.value
     const command = this.command
     if (value === 0 || value === 1) {
       await this.ctx.storage.put(stateKey, value)
       this.deviceStateChanged()
-      if (command === this.command) command?.reported(value)
+      if (payload?.type !== 'powerState' && command === this.command) command?.reported(value)
     }
     // Acknowledge after persisting valid state. Discard invalid payloads so they are not replayed.
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ack', topic: outTopic, deliveryId }))
