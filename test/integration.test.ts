@@ -16,6 +16,7 @@ import { familyMenuPage } from '../shared/pages.ts'
 import { pushSubscriptionId, type Reminder } from '../shared/reminders.ts'
 import '../scripts/dev-env.ts'
 import { MAX_ANNOUNCEMENTS } from '../worker/announcement-input.ts'
+import { nightLightTopics } from '../worker/night-light-topics.ts'
 import { hashPassword } from '../worker/password.ts'
 
 const run = promisify(execFile)
@@ -29,10 +30,9 @@ const testPassword = 'test-only announcement password'
 const sessionKey = 'ab'.repeat(32)
 const googleSecret = randomBytes(32).toString('hex')
 const brokerToken = randomBytes(32).toString('hex')
-const lightBrokerToken = randomBytes(32).toString('hex')
 const lightTopics = [
-  { input: 'mock/lamp/power/set', output: 'mock/lamp/power/state', query: 'getPower', report: 'powerState' },
-  { input: 'mock/lamp/level/set', output: 'mock/lamp/level/state', query: 'getBrightness', report: 'brightnessState' },
+  { ...nightLightTopics.power, query: 'getPower', report: 'powerState' },
+  { ...nightLightTopics.brightness, query: 'getBrightness', report: 'brightnessState' },
 ] as const
 const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
 
@@ -89,12 +89,6 @@ test('Worker protects assets and two administrators share announcements and expe
     'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
     'BROKER_URL=wss://broker-test.invalid/v1/ws',
     'BROKER_TOKEN=' + brokerToken,
-    'NIGHT_LIGHT_BROKER_URL=wss://light-broker-test.invalid/ws',
-    'NIGHT_LIGHT_BROKER_TOKEN=' + lightBrokerToken,
-    'NIGHT_LIGHT_SWITCH_IN_TOPIC=' + lightTopics[0].input,
-    'NIGHT_LIGHT_SWITCH_OUT_TOPIC=' + lightTopics[0].output,
-    'NIGHT_LIGHT_BRIGHTNESS_IN_TOPIC=' + lightTopics[1].input,
-    'NIGHT_LIGHT_BRIGHTNESS_OUT_TOPIC=' + lightTopics[1].output,
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
@@ -190,10 +184,11 @@ test('Worker protects assets and two administrators share announcements and expe
     globalThis.fetch = async (url, init) => {
       const headers = new Headers(init?.headers)
       if (headers.get('upgrade') === 'websocket') {
-        if (url === 'https://light-broker-test.invalid/ws') {
-          const authorized = headers.get('authorization') === 'Bearer ' + ${JSON.stringify(lightBrokerToken)} &&
-            headers.get('x-client-id') === 'cloud-otter-night-light'
-          if (!authorized || light.reject) return new Response(null, { status: 401 })
+        const authenticated = url === 'https://broker-test.invalid/v1/ws' &&
+          headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
+        const clientId = headers.get('x-client-id')
+        if (authenticated && clientId === 'cloud-otter-night-light') {
+          if (light.reject) return new Response(null, { status: 401 })
           const [client, server] = Object.values(new WebSocketPair())
           lightSocket = server
           server.accept()
@@ -216,9 +211,6 @@ test('Worker protects assets and two administrators share announcements and expe
           sendLight({ type: 'ready' })
           return new Response(null, { status: 101, webSocket: client })
         }
-        const authenticated = url === 'https://broker-test.invalid/v1/ws' &&
-          headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
-        const clientId = headers.get('x-client-id')
         if (authenticated && clientId === 'cloud-otter-fan') {
           if (fanBroker.reject) return new Response(null, { status: 503 })
           const [client, server] = Object.values(new WebSocketPair())
