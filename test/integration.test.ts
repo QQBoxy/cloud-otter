@@ -11,6 +11,7 @@ import { isDeepStrictEqual, promisify } from 'node:util'
 import { unstable_startWorker } from 'wrangler'
 import { fan as fanDevice } from '../shared/fan.ts'
 import type { TransactionPage, YearSummary } from '../shared/ledger.ts'
+import { nightLight } from '../shared/night-light.ts'
 import { familyMenuPage } from '../shared/pages.ts'
 import { pushSubscriptionId, type Reminder } from '../shared/reminders.ts'
 import '../scripts/dev-env.ts'
@@ -28,6 +29,11 @@ const testPassword = 'test-only announcement password'
 const sessionKey = 'ab'.repeat(32)
 const googleSecret = randomBytes(32).toString('hex')
 const brokerToken = randomBytes(32).toString('hex')
+const lightBrokerToken = randomBytes(32).toString('hex')
+const lightTopics = [
+  { input: 'mock/lamp/power/set', output: 'mock/lamp/power/state', query: 'getPower', report: 'powerState' },
+  { input: 'mock/lamp/level/set', output: 'mock/lamp/level/state', query: 'getBrightness', report: 'brightnessState' },
+] as const
 const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
 
 test('The transaction migration preserves old rows, price precision and issued IDs', async () => {
@@ -83,6 +89,12 @@ test('Worker protects assets and two administrators share announcements and expe
     'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
     'BROKER_URL=wss://broker-test.invalid/v1/ws',
     'BROKER_TOKEN=' + brokerToken,
+    'NIGHT_LIGHT_BROKER_URL=wss://light-broker-test.invalid/ws',
+    'NIGHT_LIGHT_BROKER_TOKEN=' + lightBrokerToken,
+    'NIGHT_LIGHT_SWITCH_IN_TOPIC=' + lightTopics[0].input,
+    'NIGHT_LIGHT_SWITCH_OUT_TOPIC=' + lightTopics[0].output,
+    'NIGHT_LIGHT_BRIGHTNESS_IN_TOPIC=' + lightTopics[1].input,
+    'NIGHT_LIGHT_BRIGHTNESS_OUT_TOPIC=' + lightTopics[1].output,
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
@@ -103,7 +115,30 @@ test('Worker protects assets and two administrators share announcements and expe
   const entrypoint = join(directory, 'worker.ts')
   await writeFile(entrypoint, `
     export { ReminderSchedule } from ${JSON.stringify(resolve('worker/index.ts'))}
-    import worker, { FanBroker as Fan, VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
+    import worker, { FanBroker as Fan, NightLightBroker as NightLight, VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
+    const lightTopics = ${JSON.stringify(lightTopics)}
+    const light = { power: [0, 255], frames: [], reports: true, reject: false, deliveryId: 0 }
+    let lightSocket
+    const sendLight = (frame) => lightSocket.send(JSON.stringify(frame))
+    const reportLight = (index, snapshot) => {
+      const { output, report } = lightTopics[index]
+      sendLight({
+        type: 'message', topic: output, deliveryId: ++light.deliveryId,
+        payload: { value: light.power[index], ...(snapshot && { type: report }) },
+      })
+    }
+    export class NightLightBroker extends NightLight {
+      async fixtures(mode) {
+        if (mode === 'start') await this.start()
+        if (mode === 'silent') light.reports = false
+        if (mode === 'reporting') light.reports = true
+        if (mode === 'snapshot') reportLight(0, true)
+        if (mode === 'reject') light.reject = true
+        if (mode === 'accept') light.reject = false
+        if (mode === 'close') lightSocket.close(1000)
+        return light.frames
+      }
+    }
     const pushCounts = { first: 0, second: 0 }
     const broker = { mode: 'published', handshakes: [], frames: [], logs: [] }
     const fanBroker = { frames: [], reports: true, reject: false, logs: [] }
@@ -155,6 +190,32 @@ test('Worker protects assets and two administrators share announcements and expe
     globalThis.fetch = async (url, init) => {
       const headers = new Headers(init?.headers)
       if (headers.get('upgrade') === 'websocket') {
+        if (url === 'https://light-broker-test.invalid/ws') {
+          const authorized = headers.get('authorization') === 'Bearer ' + ${JSON.stringify(lightBrokerToken)} &&
+            headers.get('x-client-id') === 'cloud-otter-night-light'
+          if (!authorized || light.reject) return new Response(null, { status: 401 })
+          const [client, server] = Object.values(new WebSocketPair())
+          lightSocket = server
+          server.accept()
+          server.addEventListener('message', ({ data }) => {
+            const frame = JSON.parse(data)
+            light.frames.push(frame)
+            if (frame.type === 'subscribe' && lightTopics.some(({ output }) => output === frame.topic)) {
+              sendLight({ type: 'subscribed', topic: frame.topic })
+            }
+            const index = lightTopics.findIndex(({ input }) => input === frame.topic)
+            if (index < 0) return
+            sendLight({ type: 'published', topic: frame.topic })
+            if (frame.payload.type === lightTopics[index].query) {
+              reportLight(index, true)
+            } else {
+              light.power[index] = frame.payload.value
+              if (light.reports || index === 1) reportLight(index, false)
+            }
+          })
+          sendLight({ type: 'ready' })
+          return new Response(null, { status: 101, webSocket: client })
+        }
         const authenticated = url === 'https://broker-test.invalid/v1/ws' &&
           headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
         const clientId = headers.get('x-client-id')
@@ -208,8 +269,6 @@ test('Worker protects assets and two administrators share announcements and expe
         const fixtures = {
           '/__test/google/expire-codes': 'UPDATE google_links SET code_expires_at = 0',
           '/__test/google/expire-access': 'UPDATE google_access_tokens SET expires_at = 0',
-          '/__test/google/fail-writes': "CREATE TRIGGER test_light_failure BEFORE UPDATE ON test_light BEGIN SELECT RAISE(ABORT, 'test write failure'); END",
-          '/__test/google/restore-writes': 'DROP TRIGGER test_light_failure',
         }
         if (request.method === 'POST' && Object.hasOwn(fixtures, path)) {
           await env.DB.prepare(fixtures[path]).run()
@@ -218,6 +277,10 @@ test('Worker protects assets and two administrators share announcements and expe
         if (path === '/__test/vacuum/broker') {
           const mode = new URL(request.url).searchParams.get('mode')
           return Response.json(await env.VACUUM_PUBLISHER.getByName('cloud-otter').fixtures(mode))
+        }
+        if (path === '/__test/night-light/broker') {
+          const mode = new URL(request.url).searchParams.get('mode')
+          return Response.json(await env.NIGHT_LIGHT_BROKER.getByName('night-light').fixtures(mode))
         }
         if (path === '/__test/fan/broker') {
           const mode = new URL(request.url).searchParams.get('mode')
@@ -369,14 +432,28 @@ test('Worker protects assets and two administrators share announcements and expe
       authorize + '?' + new URLSearchParams({ ...Object.fromEntries(fields), [name]: value })
 
     assert.equal((await status('/devices', 302)).headers.get('location'), '/login')
-    await status('/api/devices/test-light', 401)
     await status('/devices', 200, first)
-    const lamp = async (on: boolean) => {
-      const response = await status('/api/devices/test-light', 200, first)
+    const light = { id: 'night-light' }
+    const lampState = (on: boolean | null, brightness: number | null = on === null ? null : 255, powerPending = false) => ({
+      ...light, on, brightness, online: on !== null, powerPending, brightnessPending: false,
+    })
+    const lamp = async (on: boolean | null, brightness?: number) => {
+      const response = await status('/api/devices', 200, first)
       assert.equal(response.headers.get('cache-control'), 'no-store')
-      assert.deepEqual(await response.json(), { id: 'test-light', on })
+      assert.deepEqual((await response.json() as { light: object }).light, lampState(on, brightness))
     }
-    await lamp(false)
+    const lightFrames = async (mode = '') => {
+      const response = await request('/__test/night-light/broker?mode=' + mode)
+      assert.equal(response.status, 200)
+      return await response.json() as { type?: string; topic: string; payload?: object }[]
+    }
+    const eventually = async (check: () => Promise<void>) => {
+      for (let attempt = 0; attempt < 39; attempt++) {
+        try { return await check() } catch { await delay(25) }
+      }
+      await check()
+    }
+    await lamp(null)
 
     const loginRedirect = (await status(consent, 302)).headers.get('location')
     assert.ok(loginRedirect)
@@ -433,7 +510,6 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.equal(credentials.expires_in, 3600)
     assert.ok(credentials.access_token && credentials.refresh_token)
 
-    const light = { id: 'test-light' }
     const vacuum = { id: 'vacuum' }
     const fan = { id: 'fan' }
     const unknown = { id: '__proto__' }
@@ -449,8 +525,8 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.equal(sync.status, 200)
     assert.deepEqual(await sync.json(), {
       requestId: 'google-request', payload: { agentUserId: 'cloud-otter-admin-1', devices: [{
-        id: light.id, name: { name: '測試燈' }, type: 'action.devices.types.LIGHT',
-        traits: ['action.devices.traits.OnOff'], willReportState: false,
+        id: light.id, name: { name: '小夜燈' }, type: 'action.devices.types.LIGHT',
+        traits: ['action.devices.traits.OnOff', 'action.devices.traits.Brightness'], willReportState: false,
       }, {
         id: vacuum.id, name: { name: '掃地機' }, type: 'action.devices.types.VACUUM',
         traits: ['action.devices.traits.StartStop', 'action.devices.traits.Dock'],
@@ -466,19 +542,33 @@ test('Worker protects assets and two administrators share announcements and expe
       { devices: [light, unknown], execution: [onOff(on)] },
       { devices: [{ id: 'another-device' }], execution: [onOff(on)] },
     ] })
-    const query = async (on: boolean) => {
+    const query = async (on: boolean, brightness = 100) => {
       const response = await fulfill('QUERY', { devices: [light, unknown] })
       assert.equal(response.status, 200)
       assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { devices: {
-        'test-light': { on, online: true, status: 'SUCCESS' },
+        [light.id]: { on, brightness, online: true, status: 'SUCCESS' },
         ['__proto__']: { online: false, status: 'ERROR', errorCode: 'deviceNotFound' },
       } } })
+    }
+    const missing = { online: false, status: 'ERROR', errorCode: 'deviceNotFound' }
+    assert.deepEqual(await (await fulfill('QUERY', { devices: [light, { id: 'test-light' }] })).json(), {
+      requestId: 'google-request', payload: { devices: {
+        [light.id]: { online: false, status: 'OFFLINE' }, 'test-light': missing,
+      } },
+    })
+    await lightFrames('start')
+    await eventually(() => lamp(false))
+    for (const { input, output, query } of lightTopics) {
+      const frames = await lightFrames()
+      assert.ok(frames.some((frame) => isDeepStrictEqual(frame, { type: 'subscribe', topic: output })))
+      assert.ok(frames.some((frame) => isDeepStrictEqual(frame, { topic: input, payload: { type: query } })))
+      assert.ok(frames.some((frame) => frame.type === 'ack' && frame.topic === output))
     }
     for (const on of [true, true, false]) {
       const response = await execute(on)
       assert.equal(response.status, 200)
       assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { commands: [
-        { ids: [light.id], status: 'SUCCESS', states: { on, online: true } },
+        { ids: [light.id], status: 'SUCCESS', states: { on, brightness: 100, online: true } },
         { ids: [unknown.id], status: 'ERROR', errorCode: 'deviceNotFound' },
         { ids: ['another-device'], status: 'ERROR', errorCode: 'deviceNotFound' },
       ] } })
@@ -495,7 +585,7 @@ test('Worker protects assets and two administrators share announcements and expe
     const vacuumState = async (lastButton: 'start' | 'dock' | null) => {
       const app = await status('/api/devices', 200, second)
       assert.equal(app.headers.get('cache-control'), 'no-store')
-      assert.deepEqual(await app.json(), { light: { id: light.id, on: false }, vacuum: { ...vacuum, lastButton }, fan: { ...fan, on: null } })
+      assert.deepEqual(await app.json(), { light: lampState(false), vacuum: { ...vacuum, lastButton }, fan: { ...fan, on: null } })
       const response = await fulfill('QUERY', { devices: [vacuum] })
       assert.equal(response.status, 200)
       assert.deepEqual(await response.json(), { requestId: 'google-request', payload: { devices: {
@@ -695,9 +785,84 @@ test('Worker protects assets and two administrators share announcements and expe
       }
     }
     const snapshot = (on: boolean, lastButton: 'start' | 'dock', fanOn: boolean | null) => ({
-      light: { ...light, on }, vacuum: { ...vacuum, lastButton }, fan: { ...fan, on: fanOn },
+      light: lampState(on), vacuum: { ...vacuum, lastButton }, fan: { ...fan, on: fanOn },
     })
+    const setLight = (on: boolean) => request(nightLight.powerPath, 'PUT', second, { on })
+    const setBrightness = (brightness: unknown) => request(nightLight.brightnessPath, 'PUT', second, { brightness })
+    const brightnessAbsolute = (brightness: unknown) => ({
+      command: 'action.devices.commands.BrightnessAbsolute', params: { brightness },
+    })
+    const executeLight = async (...execution: object[]) => {
+      const response = await fulfill('EXECUTE', { commands: [{ devices: [light], execution }] })
+      assert.equal(response.status, 200)
+      return (await response.json() as { payload: { commands: object[] } }).payload.commands[0]
+    }
+    const lightResult = (on: boolean, brightness: number) => ({
+      ids: [light.id], status: 'SUCCESS', states: { online: true, on, brightness },
+    })
+    assert.equal((await request(nightLight.powerPath, 'PUT', undefined, { on: true })).status, 401)
+    assert.equal((await request(nightLight.brightnessPath, 'PUT', second, { brightness: 0 }, 'https://other.invalid')).status, 403)
+    assert.equal((await request(nightLight.powerPath, 'PUT', second, { on: 1 })).status, 400)
+    const beforeInvalid = await lightFrames()
+    for (const value of [-1, 256, 1.5, '128']) assert.equal((await setBrightness(value)).status, 400)
+    assert.deepEqual(await executeLight(onOff(true), brightnessAbsolute(101)), {
+      ids: [light.id], status: 'ERROR', errorCode: 'valueOutOfRange',
+    })
+    assert.deepEqual(await lightFrames(), beforeInvalid)
+    assert.ok(first)
     assert.ok(second)
+    const lightEvents = await openDeviceEvents(first)
+    const secondLightEvents = await openDeviceEvents(second)
+    try {
+      const bothSeeLight = async (expected: object) => {
+        for (const stream of [lightEvents, secondLightEvents]) {
+          let event = await stream.next()
+          while (!isDeepStrictEqual(event.light, expected)) event = await stream.next()
+        }
+      }
+      await bothSeeLight(lampState(false))
+      assert.equal((await setBrightness(0)).status, 204)
+      await bothSeeLight(lampState(false, 0))
+      await query(false, 0)
+      assert.deepEqual(await executeLight(onOff(true), brightnessAbsolute(0)), lightResult(true, 0))
+      await bothSeeLight(lampState(true, 0))
+      assert.deepEqual(await executeLight(onOff(false), brightnessAbsolute(50)), lightResult(false, 50))
+      await bothSeeLight(lampState(false, 128))
+      assert.equal((await setBrightness(255)).status, 204)
+      await bothSeeLight(lampState(false))
+
+      await lightFrames('silent')
+      const pendingLight = setLight(true)
+      await bothSeeLight(lampState(false, 255, true))
+      // The brightness command can finish independently while the power command is pending.
+      assert.equal((await setBrightness(128)).status, 204)
+      await bothSeeLight(lampState(false, 128, true))
+      await lightFrames('snapshot')
+      await bothSeeLight(lampState(true, 128, true))
+      assert.equal((await pendingLight).status, 504)
+      await bothSeeLight(lampState(true, 128))
+
+      await lightFrames('reject')
+      await lightFrames('close')
+      await bothSeeLight(lampState(null))
+      assert.equal((await setLight(false)).status, 503)
+      const beforeReconnect = (await lightFrames()).length
+      await lightFrames('accept')
+      await lightFrames('reporting')
+      await lightFrames('start')
+      await bothSeeLight(lampState(true, 128))
+      const reconnectedFrames = (await lightFrames()).slice(beforeReconnect)
+      for (const { input, output, query } of lightTopics) {
+        assert.ok(reconnectedFrames.some((frame) => isDeepStrictEqual(frame, { type: 'subscribe', topic: output })))
+        assert.ok(reconnectedFrames.some((frame) => isDeepStrictEqual(frame, { topic: input, payload: { type: query } })))
+      }
+      assert.deepEqual(await executeLight(onOff(false), brightnessAbsolute(100)), lightResult(false, 100))
+      await bothSeeLight(lampState(false))
+    } finally {
+      lightEvents.close()
+      secondLightEvents.close()
+    }
+
     const events = await openDeviceEvents(second)
     try {
       assert.deepEqual(await events.next(), snapshot(false, 'dock', true))
@@ -773,16 +938,6 @@ test('Worker protects assets and two administrators share announcements and expe
     await expectError(await fulfill('EXECUTE', { commands: [
       { devices: [light], execution: [onOff(true), { command: 'unknown', params: {} }] },
     ] }), 'functionNotSupported')
-    await fixture('fail-writes')
-    try {
-      await expectError(await execute(true), 'hardError')
-      await lamp(false)
-    } finally {
-      await fixture('restore-writes')
-    }
-    assert.equal((await execute(true)).status, 200)
-    await lamp(true)
-
     await fixture('expire-access')
     assert.equal((await fulfill('SYNC')).status, 401)
     const renewed = await refresh(credentials.refresh_token)
@@ -809,6 +964,7 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.equal(otherExecute.status, 200)
     await lamp(false)
     await status('/api/sessions/current', 200, first)
+
   })
 
   await t.test('family members share reminder rules and push only to the selected recipients', async () => {

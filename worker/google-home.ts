@@ -1,14 +1,15 @@
-import { and, eq, exists, gt, inArray } from 'drizzle-orm'
+import { and, eq, gt, inArray } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono } from 'hono'
 import { fan } from '../shared/fan.ts'
-import { testLight } from '../shared/test-light.ts'
+import { nightLight } from '../shared/night-light.ts'
 import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
-import { readTestLight } from './device-state.ts'
-import { recordVacuumRequest, writeTestLight } from './devices.ts'
+import { readNightLight } from './device-state.ts'
+import { recordVacuumRequest } from './devices.ts'
 import { fanBroker } from './fan-broker.ts'
 import { googleBearerHash, googleConfig } from './google-oauth.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
+import { nightLightBroker } from './night-light-broker.ts'
 import { googleAccessTable, googleLinkTable } from './schema.ts'
 import { logVacuumPublish, publishVacuumRequest } from './vacuum-broker.ts'
 
@@ -26,6 +27,48 @@ function targets(value: unknown): value is { id: string }[] {
 const deviceError = (errorCode: string) => ({ status: 'ERROR', errorCode })
 const success = (on: boolean) => ({ on, online: true })
 const vacuumIdleState = { online: true, isRunning: false, isDocked: false }
+
+function brightnessPercent(value: number) {
+  return Math.round(value * 100 / nightLight.maxBrightness)
+}
+
+async function executeNightLight(env: WorkerEnv['Bindings'], steps: Record<string, unknown>[]) {
+  let on: boolean | undefined
+  let brightness: number | undefined
+  for (const { command, params } of steps) {
+    if (!object(params)) return deviceError('functionNotSupported')
+    if (command === 'action.devices.commands.OnOff' && typeof params.on === 'boolean') {
+      on = params.on
+    } else if (command === 'action.devices.commands.BrightnessAbsolute') {
+      const value = params.brightness
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 100) {
+        return deviceError('valueOutOfRange')
+      }
+      brightness = Math.round(value * nightLight.maxBrightness / 100)
+    } else {
+      return deviceError('functionNotSupported')
+    }
+  }
+
+  const broker = nightLightBroker(env)
+  const results = await Promise.all([
+    on === undefined ? undefined : broker.setPower(on).catch(() => 'offline'),
+    brightness === undefined ? undefined : broker.setBrightness(brightness).catch(() => 'offline'),
+  ])
+  if (results.includes('offline')) return { status: 'OFFLINE' }
+  if (results.includes('timeout')) return deviceError('transientError')
+  const state = await readNightLight(env)
+  const reportedOn = state.on ?? on
+  const reportedBrightness = state.brightness ?? brightness
+  return {
+    status: 'SUCCESS',
+    states: {
+      online: state.online,
+      ...(reportedOn !== undefined && { on: reportedOn }),
+      ...(reportedBrightness !== undefined && { brightness: brightnessPercent(reportedBrightness) }),
+    },
+  }
+}
 
 function vacuumButton(steps: Record<string, unknown>[]): VacuumButton | null {
   const [step] = steps
@@ -71,8 +114,9 @@ googleHome.post('/fulfillment', async (c) => {
         agentUserId: link.username === c.env.ADMIN_1_USERNAME ? 'cloud-otter-admin-1' : 'cloud-otter-admin-2',
         devices: [
           {
-            id: testLight.id, type: 'action.devices.types.LIGHT', traits: ['action.devices.traits.OnOff'],
-            name: { name: testLight.name }, willReportState: false,
+            id: nightLight.id, type: 'action.devices.types.LIGHT',
+            traits: ['action.devices.traits.OnOff', 'action.devices.traits.Brightness'],
+            name: { name: nightLight.name }, willReportState: false,
           },
           {
             id: vacuum.id, type: 'action.devices.types.VACUUM',
@@ -92,11 +136,13 @@ googleHome.post('/fulfillment', async (c) => {
       if (!object(input.payload) || !targets(input.payload.devices)) return badRequest()
       const ids = new Set(input.payload.devices.map(({ id }) => id))
       const [light, fanState] = await Promise.all([
-        ids.has(testLight.id) ? readTestLight(c.env.DB).catch(() => null) : null,
+        ids.has(nightLight.id) ? readNightLight(c.env) : null,
         ids.has(fan.id) ? fanBroker(c.env).read().catch(() => null) : null,
       ])
       const readings = new Map<string, object>([
-        [testLight.id, light ? { status: 'SUCCESS', ...success(light.on) } : deviceError('hardError')],
+        [nightLight.id, light?.online && light.on !== null && light.brightness !== null
+          ? { status: 'SUCCESS', ...success(light.on), brightness: brightnessPercent(light.brightness) }
+          : { status: 'OFFLINE' }],
         [vacuum.id, { status: 'SUCCESS', ...vacuumIdleState }],
         [fan.id, fanState?.online && fanState.on !== null
           ? { status: 'SUCCESS', ...success(fanState.on) } : { status: 'OFFLINE' }],
@@ -137,7 +183,11 @@ googleHome.post('/fulfillment', async (c) => {
           commands.push(result === 'rejected' ? { ids, ...deviceError('hardError') } : { ids, status: 'SUCCESS', states: vacuumIdleState })
           continue
         }
-        if (id !== testLight.id && id !== fan.id) {
+        if (id === nightLight.id) {
+          commands.push({ ids, ...await executeNightLight(c.env, steps) })
+          continue
+        }
+        if (id !== fan.id) {
           commands.push({ ids, ...deviceError('deviceNotFound') })
           continue
         }
@@ -153,18 +203,9 @@ googleHome.post('/fulfillment', async (c) => {
           commands.push({ ids, ...deviceError('functionNotSupported') })
           continue
         }
-        if (id === fan.id) {
-          const result = await fanBroker(c.env).setPower(on).catch(() => 'unavailable')
-          if (result === 'confirmed') commands.push({ ids, status: 'SUCCESS', states: success(on) })
-          else commands.push({ ids, status: result === 'published' ? 'PENDING' : 'OFFLINE' })
-          continue
-        }
-        // All supported commands set an absolute state. Persist the final state in one update.
-        const authorized = exists(db.select({ linkId: googleAccessTable.linkId }).from(googleAccessTable)
-          .where(and(activeToken(), eq(googleAccessTable.linkId, link.id))))
-        const updated = await writeTestLight(c.env.DB, on, authorized).catch(() => null)
-        if (updated) publishDeviceState()
-        commands.push(updated ? { ids, status: 'SUCCESS', states: success(updated.on) } : { ids, ...deviceError('hardError') })
+        const result = await fanBroker(c.env).setPower(on).catch(() => 'unavailable')
+        if (result === 'confirmed') commands.push({ ids, status: 'SUCCESS', states: success(on) })
+        else commands.push({ ids, status: result === 'published' ? 'PENDING' : 'OFFLINE' })
       }
       return respond({ commands })
     }

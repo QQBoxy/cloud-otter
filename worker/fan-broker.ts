@@ -44,7 +44,7 @@ export class FanBroker extends DurableObject<Bindings> {
   openDeviceEvents(tokenHash: string, expiresAt: number) {
     return this.deviceEvents.open(async () => {
       if (!await readActiveSession(this.env.DB, tokenHash)) return null
-      return readDeviceState(this.env.DB, this.read())
+      return readDeviceState(this.env, this.read())
     }, expiresAt)
   }
 

@@ -28,19 +28,22 @@
   "durable_objects": { "bindings": [
     { "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" },
     { "name": "VACUUM_PUBLISHER", "class_name": "VacuumPublisher" },
-    { "name": "FAN_BROKER", "class_name": "FanBroker" }
+    { "name": "FAN_BROKER", "class_name": "FanBroker" },
+    { "name": "NIGHT_LIGHT_BROKER", "class_name": "NightLightBroker" }
   ] },
   "migrations": [
     { "tag": "reminder-schedule-v1", "new_sqlite_classes": ["ReminderSchedule"] },
     { "tag": "vacuum-publisher-v1", "new_sqlite_classes": ["VacuumPublisher"] },
-    { "tag": "fan-broker-v1", "new_sqlite_classes": ["FanBroker"] }
+    { "tag": "fan-broker-v1", "new_sqlite_classes": ["FanBroker"] },
+    { "tag": "night-light-broker-v1", "new_sqlite_classes": ["NightLightBroker"] }
   ],
   "env": {
     "production": {
       "durable_objects": { "bindings": [
         { "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" },
         { "name": "VACUUM_PUBLISHER", "class_name": "VacuumPublisher" },
-        { "name": "FAN_BROKER", "class_name": "FanBroker" }
+        { "name": "FAN_BROKER", "class_name": "FanBroker" },
+        { "name": "NIGHT_LIGHT_BROKER", "class_name": "NightLightBroker" }
       ] },
       "triggers": { "crons": ["* * * * *"] },
       "workers_dev": false,

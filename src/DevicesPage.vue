@@ -1,21 +1,43 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fan } from '../shared/fan.ts'
-import { testLight } from '../shared/test-light.ts'
+import { isBrightness, nightLight, type NightLightState } from '../shared/night-light.ts'
 import { isVacuumButton, vacuum, type VacuumButton } from '../shared/vacuum.ts'
 import fanOffIcon from './assets/mdi/fan-off.svg'
 import fanOnIcon from './assets/mdi/fan.svg'
 import { ApiError, request } from './request'
 
 const fanReportGraceMs = 2_000
-const on = ref<boolean>()
+const light = ref<NightLightState>()
+const lightPowerSending = ref(false)
+const lightBrightnessSending = ref(false)
+const lightPowerFeedback = ref('')
+const lightBrightnessFeedback = ref('')
+const brightnessDraft = ref<number>()
 const fanOn = ref<boolean>()
 const fanAvailable = ref<boolean>()
 const fanTarget = ref<boolean>()
 const fanFeedback = ref('')
 const lastButton = ref<VacuumButton | null>()
 const error = ref('')
-const status = computed(() => on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈')
+const lightPowerDisabled = computed(() => !light.value?.online || light.value.on === null ||
+  light.value.powerPending || lightPowerSending.value || !!error.value)
+const lightBrightnessDisabled = computed(() => !light.value?.online || light.value.brightness === null ||
+  light.value.brightnessPending || lightBrightnessSending.value || !!error.value)
+const lightStatus = computed(() => {
+  if (light.value?.powerPending) return '等待小夜燈確認開關…'
+  if (lightPowerSending.value) return '正在送出開關指令…'
+  if (lightPowerFeedback.value) return lightPowerFeedback.value
+  if (!light.value) return error.value ? '無法取得狀態' : '讀取中…'
+  if (!light.value.online) return '小夜燈離線'
+  if (light.value.on === null) return '等待小夜燈回報…'
+  return light.value.on ? '已開燈' : '已關燈'
+})
+const lightBrightnessStatus = computed(() => {
+  if (light.value?.brightnessPending) return '等待小夜燈確認亮度…'
+  if (lightBrightnessSending.value) return '正在送出亮度指令…'
+  return lightBrightnessFeedback.value
+})
 const fanStatus = computed(() => {
   if (fanOn.value !== undefined) return fanOn.value ? '開啟' : '關閉'
   if (error.value) return '無法取得狀態'
@@ -38,6 +60,41 @@ const vacuumRequest = computed(() => {
 })
 let events: EventSource | undefined
 let fanReportTimer: ReturnType<typeof setTimeout> | undefined
+
+async function toggleLightPower() {
+  if (lightPowerDisabled.value) return
+  lightPowerSending.value = true
+  lightPowerFeedback.value = ''
+  try {
+    await request(nightLight.powerPath, 'PUT', { on: !light.value?.on })
+  } catch (cause) {
+    lightPowerFeedback.value = cause instanceof ApiError ? cause.message : '無法確認小夜燈開關。'
+  } finally {
+    lightPowerSending.value = false
+  }
+}
+
+function previewBrightness(event: Event) {
+  brightnessDraft.value = (event.target as HTMLInputElement).valueAsNumber
+}
+
+async function commitBrightness(event: Event) {
+  const brightness = (event.target as HTMLInputElement).valueAsNumber
+  if (lightBrightnessDisabled.value || !isBrightness(brightness) || brightness === light.value?.brightness) {
+    brightnessDraft.value = undefined
+    return
+  }
+  lightBrightnessSending.value = true
+  lightBrightnessFeedback.value = ''
+  try {
+    await request(nightLight.brightnessPath, 'PUT', { brightness })
+  } catch (cause) {
+    lightBrightnessFeedback.value = cause instanceof ApiError ? cause.message : '無法確認小夜燈亮度。'
+  } finally {
+    brightnessDraft.value = undefined
+    lightBrightnessSending.value = false
+  }
+}
 
 function finishFanCommand(feedback = '') {
   clearTimeout(fanReportTimer)
@@ -68,23 +125,31 @@ async function toggleFanPower() {
 
 function start() {
   if (events || document.hidden) return
-  if (on.value !== undefined) error.value = '正在重新連線…'
+  if (light.value) error.value = '正在重新連線…'
   const stream = new EventSource('/api/devices/events')
   events = stream
   stream.onmessage = ({ data }) => {
     if (events !== stream) return
     try {
       const state = JSON.parse(data) as {
-        light?: { id?: unknown; on?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
+        light?: Partial<NightLightState> & { id?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
         fan?: { id?: unknown; on?: unknown }
       } | null
       const button = state?.vacuum?.lastButton
-      if (state?.light?.id !== testLight.id || typeof state.light.on !== 'boolean' ||
+      const lamp = state?.light
+      if (!state || lamp?.id !== nightLight.id || (lamp.on !== null && typeof lamp.on !== 'boolean') ||
+        (lamp.brightness !== null && !isBrightness(lamp.brightness)) || typeof lamp.online !== 'boolean' ||
+        typeof lamp.powerPending !== 'boolean' || typeof lamp.brightnessPending !== 'boolean' ||
         state.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button)) ||
         state.fan?.id !== fan.id || (state.fan.on !== null && typeof state.fan.on !== 'boolean')) {
         throw new Error('Invalid device state')
       }
-      on.value = state.light.on
+      if (lamp.on !== light.value?.on || lamp.online !== light.value?.online) lightPowerFeedback.value = ''
+      if (lamp.brightness !== light.value?.brightness || lamp.online !== light.value?.online) lightBrightnessFeedback.value = ''
+      light.value = {
+        on: lamp.on, brightness: lamp.brightness, online: lamp.online,
+        powerPending: lamp.powerPending, brightnessPending: lamp.brightnessPending,
+      }
       fanAvailable.value = state.fan.on !== null
       if (state.fan.on !== null) {
         if (fanOn.value !== state.fan.on) fanFeedback.value = ''
@@ -130,12 +195,29 @@ onUnmounted(() => {
   <main class="page">
     <h1>裝置</h1>
     <div class="device-list">
-      <section class="panel device" aria-labelledby="test-light-heading">
-        <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: on === true }"></span></span>
-        <div>
-          <h2 id="test-light-heading">{{ testLight.name }}</h2>
-          <p role="status">{{ status }}</p>
+      <section class="panel light-card" aria-labelledby="night-light-heading">
+        <div class="light-header">
+          <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: light?.on }"></span></span>
+          <div class="device-details">
+            <h2 id="night-light-heading" class="device-name">{{ nightLight.name }}</h2>
+            <span id="light-power-status" class="device-feedback" role="status">{{ lightStatus }}</span>
+          </div>
+          <button type="button" class="light-power" aria-label="小夜燈開關" aria-describedby="light-power-status"
+            :aria-pressed="light?.on ?? undefined" :disabled="lightPowerDisabled" @click="toggleLightPower">
+            <svg class="device-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" aria-hidden="true">
+              <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
+            </svg>
+          </button>
         </div>
+        <label class="light-brightness" for="light-brightness">
+          <span>亮度</span>
+          <span>{{ brightnessDraft ?? light?.brightness ?? '—' }}</span>
+        </label>
+        <input id="light-brightness" type="range" min="0" :max="nightLight.maxBrightness"
+          :value="brightnessDraft ?? light?.brightness ?? 0" :disabled="lightBrightnessDisabled"
+          aria-describedby="light-brightness-status" @input="previewBrightness" @change="commitBrightness">
+        <span id="light-brightness-status" class="device-feedback" role="status">{{ lightBrightnessStatus }}</span>
       </section>
       <section class="panel device" aria-labelledby="vacuum-heading">
         <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
@@ -188,6 +270,75 @@ onUnmounted(() => {
   .device > div {
     align-self: flex-start;
   }
+}
+
+.light-card {
+  display: grid;
+  align-content: start;
+  gap: 0.5rem;
+}
+
+.light-header {
+  display: grid;
+  grid-template-columns: 2.25rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1.25rem;
+}
+
+.light-header h2 {
+  margin: 0;
+}
+
+.light-power {
+  display: grid;
+  place-items: center;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  padding: 0.625rem;
+  border: 1px solid var(--panel-border);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.light-power[aria-pressed="true"] {
+  background: var(--navigation-active-background);
+}
+
+.light-power:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.light-brightness {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 0.5rem;
+}
+
+.light-card input {
+  inline-size: 100%;
+  margin: 0;
+  accent-color: var(--el-color-primary);
+}
+
+.device-details {
+  display: grid;
+  line-height: 1.5;
+}
+
+.device-name {
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.device-feedback {
+  font-size: 0.875rem;
+}
+
+.device-power {
+  inline-size: 100%;
 }
 
 .device {

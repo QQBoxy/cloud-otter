@@ -1,5 +1,6 @@
 import type { Context } from 'hono'
 import type { FanBroker } from './fan-broker.ts'
+import type { NightLightBroker } from './night-light-broker.ts'
 import type { ReminderSchedule } from './reminders.ts'
 import type { VacuumPublisher } from './vacuum-broker.ts'
 
@@ -12,6 +13,7 @@ export type WorkerEnv = {
     REMINDER_SCHEDULE: DurableObjectNamespace<ReminderSchedule>
     VACUUM_PUBLISHER: DurableObjectNamespace<VacuumPublisher>
     FAN_BROKER: DurableObjectNamespace<FanBroker>
+    NIGHT_LIGHT_BROKER: DurableObjectNamespace<NightLightBroker>
     LOGIN_IP_LIMIT: { limit(input: { key: string }): Promise<{ success: boolean }> }
     ADMIN_1_USERNAME: string
     ADMIN_1_PASSWORD_HASH: string
@@ -24,6 +26,12 @@ export type WorkerEnv = {
     GOOGLE_HOME_TEST_USERNAME?: string
     BROKER_URL?: string
     BROKER_TOKEN?: string
+    NIGHT_LIGHT_BROKER_URL?: string
+    NIGHT_LIGHT_BROKER_TOKEN?: string
+    NIGHT_LIGHT_SWITCH_IN_TOPIC?: string
+    NIGHT_LIGHT_SWITCH_OUT_TOPIC?: string
+    NIGHT_LIGHT_BRIGHTNESS_IN_TOPIC?: string
+    NIGHT_LIGHT_BRIGHTNESS_OUT_TOPIC?: string
     VAPID_PUBLIC_KEY?: string
     VAPID_PRIVATE_KEY?: string
     VAPID_SUBJECT?: string
