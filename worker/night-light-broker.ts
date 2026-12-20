@@ -3,6 +3,7 @@ import { isBrightness, nightLight, type NightLightState } from '../shared/night-
 import { brokerUrl, openBrokerSocket } from './broker.ts'
 import { fanBroker } from './fan-broker.ts'
 import type { WorkerEnv } from './http.ts'
+import { nightLightTopics } from './night-light-topics.ts'
 
 type Bindings = WorkerEnv['Bindings']
 export type NightLightCommandResult = 'confirmed' | 'timeout' | 'offline'
@@ -64,11 +65,11 @@ export class NightLightBroker extends DurableObject<Bindings> {
   }
 
   setPower(on: boolean) {
-    return this.enqueue(this.power, this.env.NIGHT_LIGHT_SWITCH_IN_TOPIC, on ? 1 : 0)
+    return this.enqueue(this.power, nightLightTopics.power.input, on ? 1 : 0)
   }
 
   setBrightness(value: number) {
-    return this.enqueue(this.brightness, this.env.NIGHT_LIGHT_BRIGHTNESS_IN_TOPIC, value)
+    return this.enqueue(this.brightness, nightLightTopics.brightness.input, value)
   }
 
   private changed() {
@@ -78,15 +79,9 @@ export class NightLightBroker extends DurableObject<Bindings> {
   }
 
   private config() {
-    const url = brokerUrl(this.env.NIGHT_LIGHT_BROKER_URL)
-    const token = this.env.NIGHT_LIGHT_BROKER_TOKEN
-    const switchIn = this.env.NIGHT_LIGHT_SWITCH_IN_TOPIC
-    const switchOut = this.env.NIGHT_LIGHT_SWITCH_OUT_TOPIC
-    const brightnessIn = this.env.NIGHT_LIGHT_BRIGHTNESS_IN_TOPIC
-    const brightnessOut = this.env.NIGHT_LIGHT_BRIGHTNESS_OUT_TOPIC
-    if (!url || !token || !switchIn || !switchOut || !brightnessIn || !brightnessOut ||
-      new Set([switchIn, switchOut, brightnessIn, brightnessOut]).size !== 4) return null
-    return { url, token, switchIn, switchOut, brightnessIn, brightnessOut }
+    const url = brokerUrl(this.env.BROKER_URL)
+    const token = this.env.BROKER_TOKEN
+    return url && token ? { url, token } : null
   }
 
   private ensureConnection(): Promise<WebSocket | null> {
@@ -104,9 +99,9 @@ export class NightLightBroker extends DurableObject<Bindings> {
     const timeout = setTimeout(() => controller.abort(), connectionTimeoutMs)
     let socket: WebSocket | null = null
     const topics = [
-      { channel: this.power, input: config.switchIn, output: config.switchOut, query: 'getPower', snapshot: 'powerState' },
+      { channel: this.power, ...nightLightTopics.power, query: 'getPower', snapshot: 'powerState' },
       {
-        channel: this.brightness, input: config.brightnessIn, output: config.brightnessOut,
+        channel: this.brightness, ...nightLightTopics.brightness,
         query: 'getBrightness', snapshot: 'brightnessState',
       },
     ]
@@ -202,7 +197,7 @@ export class NightLightBroker extends DurableObject<Bindings> {
     if (socket.readyState === WebSocket.OPEN) socket.close(1000)
   }
 
-  private enqueue(channel: Channel, topic: string | undefined, value: number) {
+  private enqueue(channel: Channel, topic: string, value: number) {
     const deadline = Date.now() + commandTimeoutMs
     const result = channel.queue.then(() => this.send(channel, topic, value, deadline))
       .catch((): NightLightCommandResult => 'offline')
@@ -210,8 +205,8 @@ export class NightLightBroker extends DurableObject<Bindings> {
     return result
   }
 
-  private async send(channel: Channel, topic: string | undefined, value: number, deadline: number): Promise<NightLightCommandResult> {
-    if (!topic || Date.now() >= deadline) return 'offline'
+  private async send(channel: Channel, topic: string, value: number, deadline: number): Promise<NightLightCommandResult> {
+    if (Date.now() >= deadline) return 'offline'
     const socket = await this.ensureConnection()
     const remaining = deadline - Date.now()
     if (!socket || socket.readyState !== WebSocket.OPEN || remaining <= 0) return 'offline'

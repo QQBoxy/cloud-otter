@@ -26,12 +26,6 @@ export type WorkerEnv = {
     GOOGLE_HOME_TEST_USERNAME?: string
     BROKER_URL?: string
     BROKER_TOKEN?: string
-    NIGHT_LIGHT_BROKER_URL?: string
-    NIGHT_LIGHT_BROKER_TOKEN?: string
-    NIGHT_LIGHT_SWITCH_IN_TOPIC?: string
-    NIGHT_LIGHT_SWITCH_OUT_TOPIC?: string
-    NIGHT_LIGHT_BRIGHTNESS_IN_TOPIC?: string
-    NIGHT_LIGHT_BRIGHTNESS_OUT_TOPIC?: string
     VAPID_PUBLIC_KEY?: string
     VAPID_PRIVATE_KEY?: string
     VAPID_SUBJECT?: string
