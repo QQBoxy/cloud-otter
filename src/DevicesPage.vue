@@ -1,17 +1,23 @@
 <script setup lang="ts">
+import { ElSwitch } from 'element-plus'
+import 'element-plus/es/components/switch/style/css'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fan } from '../shared/fan.ts'
 import { testLight } from '../shared/test-light.ts'
 import { isVacuumButton, vacuum, type VacuumButton } from '../shared/vacuum.ts'
+import { ApiError, request } from './request'
 
 const on = ref<boolean>()
 const fanOn = ref<boolean | null>()
+const fanBusy = ref(false)
+const fanFeedback = ref('')
 const lastButton = ref<VacuumButton | null>()
 const error = ref('')
 const status = computed(() => on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈')
 const fanStatus = computed(() =>
   fanOn.value === undefined ? '讀取中…' : fanOn.value === null ? '尚無狀態回報' : fanOn.value ? '開啟' : '關閉',
 )
+const fanControlDisabled = computed(() => typeof fanOn.value !== 'boolean' || !!error.value)
 const vacuumRequest = computed(() => {
   switch (lastButton.value) {
     case 'start': return '已請求啟停'
@@ -20,6 +26,23 @@ const vacuumRequest = computed(() => {
   }
 })
 let events: EventSource | undefined
+
+async function toggleFanPower() {
+  if (fanControlDisabled.value || fanBusy.value) return
+  const on = !fanOn.value
+  fanBusy.value = true
+  fanFeedback.value = ''
+  try {
+    const response = await request(fan.powerPath, 'PUT', { on })
+    if (response.status === 202) {
+      fanFeedback.value = '指令已送出，尚未收到電風扇確認。'
+    }
+  } catch (error) {
+    fanFeedback.value = error instanceof ApiError ? error.message : '無法送出電風扇指令，請稍後再試。'
+  } finally {
+    fanBusy.value = false
+  }
+}
 
 function start() {
   if (events || document.hidden) return
@@ -40,6 +63,7 @@ function start() {
         throw new Error('Invalid device state')
       }
       on.value = state.light.on
+      if (fanOn.value !== state.fan.on) fanFeedback.value = ''
       fanOn.value = state.fan.on
       lastButton.value = button
       error.value = ''
@@ -78,7 +102,6 @@ onUnmounted(() => {
 <template>
   <main class="page">
     <h1>裝置</h1>
-    <p v-if="error" role="status">{{ error }}</p>
     <section class="device" aria-labelledby="test-light-heading">
       <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: on === true }"></span></span>
       <div>
@@ -91,18 +114,32 @@ onUnmounted(() => {
       <div>
         <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
         <p role="status">停止</p>
-        <p v-if="vacuumRequest">{{ vacuumRequest }}</p>
+        <p class="vacuum-request">{{ vacuumRequest }}</p>
       </div>
     </section>
-    <section class="device" aria-labelledby="fan-heading">
+    <section class="device fan-device" aria-labelledby="fan-heading">
       <span class="device-icon" aria-hidden="true">
         <span class="fan"><span></span><span></span><span></span></span>
       </span>
-      <div>
-        <h2 id="fan-heading">{{ fan.name }}</h2>
+      <div class="fan-details">
+        <div class="fan-header">
+          <h2 id="fan-heading">{{ fan.name }}</h2>
+          <ElSwitch
+            class="fan-switch"
+            aria-label="電風扇電源"
+            size="large"
+            :width="52"
+            :model-value="fanOn === true"
+            :loading="fanBusy"
+            :disabled="fanControlDisabled || fanBusy"
+            @change="toggleFanPower"
+          />
+        </div>
         <p role="status">{{ fanStatus }}</p>
+        <p v-if="fanFeedback" role="status">{{ fanFeedback }}</p>
       </div>
     </section>
+    <p v-if="error" role="status">{{ error }}</p>
   </main>
 </template>
 
@@ -126,7 +163,34 @@ onUnmounted(() => {
 }
 
 .device p {
+  line-height: 1.5;
   margin-top: 0.35rem;
+}
+
+.vacuum-request {
+  min-block-size: 1lh;
+}
+
+.fan-device {
+  align-items: flex-start;
+}
+
+.fan-details {
+  flex: 1;
+  min-width: 0;
+}
+
+.fan-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+@media (min-width: 52rem) {
+  .fan-header {
+    justify-content: flex-start;
+  }
 }
 
 .device-icon {
@@ -134,6 +198,11 @@ onUnmounted(() => {
   place-items: center;
   flex: 0 0 2.25rem;
   height: 2.5rem;
+}
+
+.fan-switch {
+  flex-shrink: 0;
+  min-height: 44px;
 }
 
 .bulb {
