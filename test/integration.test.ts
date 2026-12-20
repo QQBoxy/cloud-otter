@@ -105,7 +105,7 @@ test('Worker protects assets and two administrators share announcements and expe
     import worker, { FanBroker as Fan, VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
     const pushCounts = { first: 0, second: 0 }
     const broker = { mode: 'published', handshakes: [], frames: [], logs: [] }
-    const fanBroker = { frames: [], reports: true }
+    const fanBroker = { frames: [], reports: true, logs: [] }
     let fanSocket
     let fanDeliveryId = 0
     const fanInTopic = 'duckfan/power/inTopic'
@@ -118,6 +118,7 @@ test('Worker protects assets and two administrators share announcements and expe
     const info = console.info.bind(console)
     console.info = (entry, ...rest) => {
       if (entry?.event === 'vacuum_control') broker.logs.push(entry)
+      if (entry?.event === 'fan_broker') fanBroker.logs.push(entry)
       info(entry, ...rest)
     }
     export class VacuumPublisher extends Publisher {
@@ -128,6 +129,7 @@ test('Worker protects assets and two administrators share announcements and expe
     }
     export class FanBroker extends Fan {
       async fixtures(mode) {
+        if (mode === 'logs') return fanBroker.logs
         if (mode === 'start') await this.start()
         if (mode === 'silent') fanBroker.reports = false
         if (mode === 'query-published') fanPublished(fanSocket)
@@ -621,6 +623,21 @@ test('Worker protects assets and two administrators share announcements and expe
     await waitForFanFrames([...initialFanFrames, ack(1)])
     await fanFrames('query-published')
     await started
+    const fanLogsResponse = await request('/__test/fan/broker?mode=logs')
+    assert.equal(fanLogsResponse.status, 200)
+    const fanLogs = await fanLogsResponse.json() as { connectionId: string }[]
+    const connectionId = fanLogs[0]?.connectionId
+    assert.ok(connectionId)
+    const log = { event: 'fan_broker', connectionId }
+    assert.deepEqual(fanLogs, [
+      { ...log, stage: 'handshake', result: 'upgraded' },
+      { ...log, stage: 'subscribe_sent', topic: outTopic },
+      { ...log, stage: 'subscribed', topic: outTopic },
+      { ...log, stage: 'get_power_sent', topic: inTopic },
+      { ...log, stage: 'power_state_received', topic: outTopic, deliveryId: 1, value: 0 },
+      { ...log, stage: 'power_state_stored', topic: outTopic, deliveryId: 1, value: 0 },
+      { ...log, stage: 'get_power_published', topic: inTopic },
+    ])
     await fanFrames('duplicate-subscription')
     assert.deepEqual(await executeFan('true'), { ids: [fan.id], status: 'ERROR', errorCode: 'functionNotSupported' })
     for (const on of [true, false]) {

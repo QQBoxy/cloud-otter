@@ -1,5 +1,10 @@
 # 專案開發規範
 
+## 正式環境部署
+
+- 所有正式環境變更都必須先開 PR，依 GitHub 的審查與檢查流程合併到 `main`，再由 GitHub Actions 部署。熱修正也適用。
+- 禁止直接推送到 `main`，或透過 Wrangler、Cloudflare 控制台、API 等方式繞過 PR 與 CI 直接部署正式環境。
+
 ## RESTful API
 
 - 以資源為中心設計 API。路徑以名詞表示資源，操作由 HTTP 方法表達。

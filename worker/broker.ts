@@ -8,7 +8,7 @@ export function brokerUrl(value: string | undefined) {
 export async function openBrokerSocket(url: string, token: string, clientId: string, signal: AbortSignal) {
   const upgrade = await fetch(url, {
     headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + token, 'X-Client-ID': clientId },
-    redirect: 'error',
+    redirect: 'manual',
     signal,
   })
   if (!upgrade.webSocket) await upgrade.body?.cancel()

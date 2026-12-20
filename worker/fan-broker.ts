@@ -53,7 +53,13 @@ export class FanBroker extends DurableObject<Bindings> {
   }
 
   async start() {
-    if (!this.env.BROKER_TOKEN || !brokerUrl(this.env.BROKER_URL)) return
+    if (!this.env.BROKER_TOKEN || !brokerUrl(this.env.BROKER_URL)) {
+      console.warn({
+        event: 'fan_broker', stage: 'handshake', result: 'skipped',
+        reason: this.env.BROKER_TOKEN ? 'invalid_broker_url' : 'missing_token',
+      })
+      return
+    }
     if (await this.ctx.storage.getAlarm() === null) {
       await this.ctx.storage.setAlarm(Date.now() + reconnectIntervalMs)
     }
@@ -82,22 +88,34 @@ export class FanBroker extends DurableObject<Bindings> {
     const token = this.env.BROKER_TOKEN
     const url = brokerUrl(this.env.BROKER_URL)
     if (!token || !url) return null
+    const connectionId = crypto.randomUUID()
+    const log = { event: 'fan_broker', connectionId }
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), connectionTimeoutMs)
     let socket: WebSocket | null = null
     try {
       socket = await openBrokerSocket(url, token, clientId, controller.signal)
-      if (!socket) return null
+      if (!socket) {
+        console.warn({ ...log, stage: 'handshake', result: 'failed', reason: 'handshake_rejected' })
+        return null
+      }
+      console.info({ ...log, stage: 'handshake', result: 'upgraded' })
       const connection = socket
       return await new Promise<WebSocket | null>((resolve) => {
         let awaitingQueryReceipt = false
-        const disconnect = () => {
+        let lastStage = 'handshake'
+        let disconnected = false
+        const disconnect = (reason: string) => {
+          if (!disconnected) {
+            disconnected = true
+            console.warn({ ...log, stage: 'disconnected', lastStage, reason })
+          }
           this.disconnect(connection)
           resolve(null)
         }
-        controller.signal.addEventListener('abort', disconnect, { once: true })
-        connection.addEventListener('close', disconnect, { once: true })
-        connection.addEventListener('error', disconnect, { once: true })
+        controller.signal.addEventListener('abort', () => disconnect('timeout'), { once: true })
+        connection.addEventListener('close', () => disconnect('socket_closed'), { once: true })
+        connection.addEventListener('error', () => disconnect('socket_error'), { once: true })
         connection.addEventListener('message', ({ data }) => {
           if (typeof data !== 'string' || connection.readyState !== WebSocket.OPEN) return
           let frame: { type?: unknown; topic?: unknown; payload?: PowerReport; deliveryId?: unknown } | null
@@ -110,18 +128,26 @@ export class FanBroker extends DurableObject<Bindings> {
           try {
             if (frame.type === 'ready' && this.socket !== connection) {
               connection.send(JSON.stringify({ type: 'subscribe', topic: outTopic }))
+              lastStage = 'subscribe_sent'
+              console.info({ ...log, stage: lastStage, topic: outTopic })
             } else if (frame.type === 'subscribed' && frame.topic === outTopic) {
               if (this.socket === connection) return
+              lastStage = 'subscribed'
+              console.info({ ...log, stage: lastStage, topic: outTopic })
               this.socket = connection
               awaitingQueryReceipt = true
               connection.send(JSON.stringify({ topic: inTopic, payload: { type: 'getPower' } }))
+              lastStage = 'get_power_sent'
+              console.info({ ...log, stage: lastStage, topic: inTopic })
               this.deviceStateChanged()
             } else if (frame.type === 'error') {
-              disconnect()
+              disconnect('broker_error')
             } else if (this.socket === connection) {
               if (frame.type === 'published' && frame.topic === inTopic) {
                 if (awaitingQueryReceipt) {
                   awaitingQueryReceipt = false
+                  lastStage = 'get_power_published'
+                  console.info({ ...log, stage: lastStage, topic: inTopic })
                   resolve(connection)
                 } else {
                   this.command?.published()
@@ -129,17 +155,22 @@ export class FanBroker extends DurableObject<Bindings> {
               }
               if (frame.type === 'message' && frame.topic === outTopic &&
                 typeof frame.deliveryId === 'number' && Number.isSafeInteger(frame.deliveryId) && frame.deliveryId > 0) {
-                this.ctx.waitUntil(this.recordState(connection, frame.payload, frame.deliveryId).catch(disconnect))
+                this.ctx.waitUntil(this.recordState(connection, frame.payload, frame.deliveryId, connectionId)
+                  .catch(() => disconnect('report_processing_failed')))
               }
             }
           } catch {
-            disconnect()
+            disconnect('frame_handling_failed')
           }
         })
         connection.accept()
-        if (controller.signal.aborted) disconnect()
+        if (controller.signal.aborted) disconnect('timeout')
       })
     } catch {
+      console.warn({
+        ...log, stage: socket ? 'socket_setup' : 'handshake', result: 'failed',
+        reason: controller.signal.aborted ? 'timeout' : socket ? 'accept_failed' : 'connect_failed',
+      })
       if (socket) this.disconnect(socket)
       return null
     } finally {
@@ -156,13 +187,20 @@ export class FanBroker extends DurableObject<Bindings> {
     if (socket.readyState === WebSocket.OPEN) socket.close(1000)
   }
 
-  private async recordState(socket: WebSocket, payload: PowerReport | undefined, deliveryId: number) {
+  private async recordState(socket: WebSocket, payload: PowerReport | undefined, deliveryId: number, connectionId: string) {
     const value = payload?.value
+    const valid = value === 0 || value === 1
+    const isPowerState = payload?.type === 'powerState'
+    const log = { event: 'fan_broker', connectionId, topic: outTopic, deliveryId }
+    if (isPowerState) console.info({ ...log, stage: 'power_state_received', value: valid ? value : undefined })
     const command = this.command
-    if (value === 0 || value === 1) {
+    if (valid) {
       await this.ctx.storage.put(stateKey, value)
+      if (isPowerState) console.info({ ...log, stage: 'power_state_stored', value })
       this.deviceStateChanged()
-      if (payload?.type !== 'powerState' && command === this.command) command?.reported(value)
+      if (!isPowerState && command === this.command) command?.reported(value)
+    } else if (isPowerState) {
+      console.warn({ ...log, stage: 'power_state_discarded', reason: 'invalid_value' })
     }
     // Acknowledge after persisting valid state. Discard invalid payloads so they are not replayed.
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ack', topic: outTopic, deliveryId }))
