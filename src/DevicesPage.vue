@@ -167,15 +167,27 @@ onUnmounted(() => {
           <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
         </svg>
       </button>
-      <span class="fan-announcement" role="status">{{ fanNotice || fanStatus }}</span>
     </div>
+    <span class="fan-announcement" role="status">{{ fanNotice || fanStatus }}</span>
     <p v-if="error" role="status">{{ error }}</p>
   </main>
 </template>
 
 <style scoped>
 .device-list {
-  max-inline-size: 44rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+@media (min-width: 64rem) {
+  .device-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .device > div {
+    align-self: flex-start;
+  }
 }
 
 .device {
@@ -187,10 +199,6 @@ onUnmounted(() => {
 .device h2,
 .device p {
   margin: 0;
-}
-
-.device + .device {
-  margin-top: 1rem;
 }
 
 .device p {
@@ -208,7 +216,6 @@ onUnmounted(() => {
   align-items: center;
   gap: 1.25rem;
   inline-size: 100%;
-  margin-block-start: 1rem;
   font: inherit;
   color: inherit;
   text-align: start;
