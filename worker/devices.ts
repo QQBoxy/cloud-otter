@@ -1,21 +1,16 @@
-import { and, eq, exists, gt, sql, type SQL } from 'drizzle-orm'
+import { and, eq, exists, gt, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { fan } from '../shared/fan.ts'
-import { testLight } from '../shared/test-light.ts'
+import { isBrightness, nightLight } from '../shared/night-light.ts'
 import type { VacuumButton } from '../shared/vacuum.ts'
-import { readDeviceState, readTestLight } from './device-state.ts'
+import { readDeviceState } from './device-state.ts'
 import { fanBroker } from './fan-broker.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
-import { googleAccessTable, testLightTable, vacuumButtonTable } from './schema.ts'
+import { nightLightBroker, type NightLightCommandResult } from './night-light-broker.ts'
+import { googleAccessTable, vacuumButtonTable } from './schema.ts'
 
 export const devices = new Hono<WorkerEnv>()
-
-export function writeTestLight(database: D1Database, on: boolean, authorized: SQL) {
-  return drizzle(database).update(testLightTable).set({ on })
-    .where(and(eq(testLightTable.id, testLight.id), authorized))
-    .returning({ on: testLightTable.on }).get()
-}
 
 export async function recordVacuumRequest(database: D1Database, requestId: string, button: VacuumButton, tokenHash: string) {
   const db = drizzle(database)
@@ -36,7 +31,7 @@ export async function recordVacuumRequest(database: D1Database, requestId: strin
 }
 
 devices.get('/api/devices', async (c) => {
-  return c.json(await readDeviceState(c.env.DB, fanBroker(c.env).read().catch(() => null)))
+  return c.json(await readDeviceState(c.env, fanBroker(c.env).read().catch(() => null)))
 })
 
 devices.get('/api/devices/events', (c) =>
@@ -52,4 +47,21 @@ devices.put(fan.powerPath, async (c) => {
   return c.json({ error: '目前無法送出電風扇指令，請稍後再試。' }, 503)
 })
 
-devices.get(testLight.path, async (c) => c.json(await readTestLight(c.env.DB)))
+async function nightLightResponse(c: Context<WorkerEnv>, command: Promise<NightLightCommandResult>) {
+  const result = await command.catch(() => 'offline')
+  if (result === 'confirmed') return c.body(null, 204)
+  if (result === 'timeout') return c.json({ error: '等待小夜燈確認逾時。' }, 504)
+  return c.json({ error: '小夜燈目前離線，請稍後再試。' }, 503)
+}
+
+devices.put(nightLight.powerPath, async (c) => {
+  const { on } = await jsonObject(c)
+  if (typeof on !== 'boolean') return c.json({ error: '請指定要開啟或關閉小夜燈。' }, 400)
+  return nightLightResponse(c, nightLightBroker(c.env).setPower(on))
+})
+
+devices.put(nightLight.brightnessPath, async (c) => {
+  const { brightness } = await jsonObject(c)
+  if (!isBrightness(brightness)) return c.json({ error: '亮度須為 0 到 255 的整數。' }, 400)
+  return nightLightResponse(c, nightLightBroker(c.env).setBrightness(brightness))
+})

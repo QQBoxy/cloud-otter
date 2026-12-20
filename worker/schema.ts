@@ -56,11 +56,6 @@ export const pushSubscriptionTable = sqliteTable('push_subscriptions', {
   auth: text().notNull(),
 }, (table) => [index('push_subscriptions_owner').on(table.username)])
 
-export const testLightTable = sqliteTable('test_light', {
-  id: text().notNull().primaryKey(),
-  on: integer('is_on', { mode: 'boolean' }).notNull(),
-})
-
 export const vacuumButtonTable = sqliteTable('vacuum_button_presses', {
   id: integer().primaryKey({ autoIncrement: true }),
   requestId: text('request_id').notNull().unique(),
