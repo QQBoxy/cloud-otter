@@ -13,6 +13,7 @@
   --panel-border: #d6e4de;
   --panel-radius: .75rem;
   --panel-padding: 1rem;
+  --navigation-active-background: #e1f0ea;
 }
 
 * { box-sizing: border-box; }
@@ -237,7 +238,7 @@ body { margin: 0; }
 
 .app-navigation a[aria-current="page"],
 .app-navigation a:hover,
-.feature-list a:hover { background: #e1f0ea; color: #135542; }
+.feature-list a:hover { background: var(--navigation-active-background); color: #135542; }
 
 .app-navigation a[aria-current="page"] { font-weight: 700; }
 .feature-list { list-style: none; display: grid; gap: .75rem; padding: 0; }

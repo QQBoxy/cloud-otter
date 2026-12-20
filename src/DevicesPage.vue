@@ -1,23 +1,34 @@
 <script setup lang="ts">
-import { ElSwitch } from 'element-plus'
-import 'element-plus/es/components/switch/style/css'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fan } from '../shared/fan.ts'
 import { testLight } from '../shared/test-light.ts'
 import { isVacuumButton, vacuum, type VacuumButton } from '../shared/vacuum.ts'
+import fanOffIcon from './assets/mdi/fan-off.svg'
+import fanOnIcon from './assets/mdi/fan.svg'
 import { ApiError, request } from './request'
 
+const fanReportGraceMs = 2_000
 const on = ref<boolean>()
-const fanOn = ref<boolean | null>()
-const fanBusy = ref(false)
+const fanOn = ref<boolean>()
+const fanAvailable = ref<boolean>()
+const fanTarget = ref<boolean>()
 const fanFeedback = ref('')
 const lastButton = ref<VacuumButton | null>()
 const error = ref('')
 const status = computed(() => on.value === undefined ? '讀取中…' : on.value ? '已開燈' : '已關燈')
-const fanStatus = computed(() =>
-  fanOn.value === undefined ? '讀取中…' : fanOn.value === null ? '尚無狀態回報' : fanOn.value ? '開啟' : '關閉',
-)
-const fanControlDisabled = computed(() => typeof fanOn.value !== 'boolean' || !!error.value)
+const fanStatus = computed(() => {
+  if (fanOn.value !== undefined) return fanOn.value ? '開啟' : '關閉'
+  if (error.value) return '無法取得狀態'
+  return fanAvailable.value === undefined ? '讀取中…' : '尚無狀態回報'
+})
+const fanControlDisabled = computed(() => !fanAvailable.value || !!error.value || fanTarget.value !== undefined)
+const fanNotice = computed(() => {
+  if (fanTarget.value !== undefined && fanTarget.value !== fanOn.value) {
+    return fanTarget.value ? '開啟中…' : '關閉中…'
+  }
+  const unavailable = fanOn.value !== undefined && (!fanAvailable.value || error.value)
+  return unavailable ? [fanFeedback.value, '暫時無法控制'].filter(Boolean).join(' · ') : fanFeedback.value
+})
 const vacuumRequest = computed(() => {
   switch (lastButton.value) {
     case 'start': return '已請求啟停'
@@ -26,21 +37,32 @@ const vacuumRequest = computed(() => {
   }
 })
 let events: EventSource | undefined
+let fanReportTimer: ReturnType<typeof setTimeout> | undefined
+
+function finishFanCommand(feedback = '') {
+  clearTimeout(fanReportTimer)
+  fanReportTimer = undefined
+  fanTarget.value = undefined
+  fanFeedback.value = feedback
+}
 
 async function toggleFanPower() {
-  if (fanControlDisabled.value || fanBusy.value) return
-  const on = !fanOn.value
-  fanBusy.value = true
+  if (fanControlDisabled.value) return
+  const target = !fanOn.value
+  fanTarget.value = target
   fanFeedback.value = ''
   try {
-    const response = await request(fan.powerPath, 'PUT', { on })
-    if (response.status === 202) {
-      fanFeedback.value = '指令已送出，尚未收到電風扇確認。'
-    }
+    const response = await request(fan.powerPath, 'PUT', { on: target })
+    if (fanTarget.value === undefined) return
+    if (fanOn.value === target) finishFanCommand()
+    else if (response.status === 204) {
+      // The device report may reach the page after the HTTP response.
+      fanReportTimer = setTimeout(() => finishFanCommand('未確認'), fanReportGraceMs)
+    } else finishFanCommand('未確認')
   } catch (error) {
-    fanFeedback.value = error instanceof ApiError ? error.message : '無法送出電風扇指令，請稍後再試。'
-  } finally {
-    fanBusy.value = false
+    if (fanTarget.value !== undefined) {
+      finishFanCommand(error instanceof ApiError ? '無法送出指令' : '未確認')
+    }
   }
 }
 
@@ -63,8 +85,12 @@ function start() {
         throw new Error('Invalid device state')
       }
       on.value = state.light.on
-      if (fanOn.value !== state.fan.on) fanFeedback.value = ''
-      fanOn.value = state.fan.on
+      fanAvailable.value = state.fan.on !== null
+      if (state.fan.on !== null) {
+        if (fanOn.value !== state.fan.on) fanFeedback.value = ''
+        fanOn.value = state.fan.on
+        if (fanReportTimer !== undefined && fanTarget.value === state.fan.on) finishFanCommand()
+      }
       lastButton.value = button
       error.value = ''
     } catch {
@@ -96,61 +122,66 @@ onMounted(() => {
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', visibilityChanged)
   stop()
+  finishFanCommand()
 })
 </script>
 
 <template>
   <main class="page">
     <h1>裝置</h1>
-    <section class="device" aria-labelledby="test-light-heading">
-      <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: on === true }"></span></span>
-      <div>
-        <h2 id="test-light-heading">{{ testLight.name }}</h2>
-        <p role="status">{{ status }}</p>
-      </div>
-    </section>
-    <section class="device" aria-labelledby="vacuum-heading">
-      <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
-      <div>
-        <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
-        <p role="status">停止</p>
-        <p class="vacuum-request">{{ vacuumRequest }}</p>
-      </div>
-    </section>
-    <section class="device fan-device" aria-labelledby="fan-heading">
-      <span class="device-icon" aria-hidden="true">
-        <span class="fan"><span></span><span></span><span></span></span>
-      </span>
-      <div class="fan-details">
-        <div class="fan-header">
-          <h2 id="fan-heading">{{ fan.name }}</h2>
-          <ElSwitch
-            class="fan-switch"
-            aria-label="電風扇電源"
-            size="large"
-            :width="52"
-            :model-value="fanOn === true"
-            :loading="fanBusy"
-            :disabled="fanControlDisabled || fanBusy"
-            @change="toggleFanPower"
-          />
+    <div class="device-list">
+      <section class="panel device" aria-labelledby="test-light-heading">
+        <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: on === true }"></span></span>
+        <div>
+          <h2 id="test-light-heading">{{ testLight.name }}</h2>
+          <p role="status">{{ status }}</p>
         </div>
-        <p role="status">{{ fanStatus }}</p>
-        <p v-if="fanFeedback" role="status">{{ fanFeedback }}</p>
-      </div>
-    </section>
+      </section>
+      <section class="panel device" aria-labelledby="vacuum-heading">
+        <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
+        <div>
+          <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
+          <p role="status">停止</p>
+          <p class="vacuum-request">{{ vacuumRequest }}</p>
+        </div>
+      </section>
+      <button
+        type="button"
+        class="panel fan-card"
+        aria-labelledby="fan-name"
+        aria-describedby="fan-status fan-notice"
+        :aria-pressed="fanOn"
+        :aria-disabled="fanControlDisabled"
+        @click="toggleFanPower"
+      >
+        <span class="fan-icon" aria-hidden="true">
+          <img v-if="fanOn !== undefined" :src="fanOn ? fanOnIcon : fanOffIcon" alt="" width="32" height="32">
+        </span>
+        <span class="fan-details">
+          <span id="fan-name">{{ fan.name }}</span>
+          <span id="fan-status">{{ fanStatus }}</span>
+          <span id="fan-notice" class="fan-notice">{{ fanNotice }}</span>
+        </span>
+        <svg class="fan-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" aria-hidden="true">
+          <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
+        </svg>
+      </button>
+      <span class="fan-announcement" role="status">{{ fanNotice || fanStatus }}</span>
+    </div>
     <p v-if="error" role="status">{{ error }}</p>
   </main>
 </template>
 
 <style scoped>
+.device-list {
+  max-inline-size: 44rem;
+}
+
 .device {
   display: flex;
   align-items: center;
   gap: 1.25rem;
-  padding: 1rem;
-  border: 1px solid currentColor;
-  border-radius: 0.75rem;
 }
 
 .device h2,
@@ -171,26 +202,63 @@ onUnmounted(() => {
   min-block-size: 1lh;
 }
 
-.fan-device {
-  align-items: flex-start;
+.fan-card {
+  display: grid;
+  grid-template-columns: 2.25rem minmax(0, 1fr) 1.5rem;
+  align-items: center;
+  gap: 1.25rem;
+  inline-size: 100%;
+  margin-block-start: 1rem;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.fan-card[aria-pressed="true"] {
+  background: var(--navigation-active-background);
+}
+
+.fan-card[aria-disabled="true"] {
+  cursor: default;
+}
+
+.fan-card:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 3px;
+}
+
+.fan-icon {
+  display: grid;
+  place-items: center;
 }
 
 .fan-details {
-  flex: 1;
-  min-width: 0;
+  display: grid;
+  line-height: 1.5;
 }
 
-.fan-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
+#fan-name {
+  font-size: 1.5rem;
+  font-weight: 700;
 }
 
-@media (min-width: 52rem) {
-  .fan-header {
-    justify-content: flex-start;
-  }
+.fan-notice {
+  min-block-size: 1lh;
+  font-size: 0.875rem;
+}
+
+.fan-power {
+  inline-size: 100%;
+}
+
+.fan-announcement {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .device-icon {
@@ -198,11 +266,6 @@ onUnmounted(() => {
   place-items: center;
   flex: 0 0 2.25rem;
   height: 2.5rem;
-}
-
-.fan-switch {
-  flex-shrink: 0;
-  min-height: 44px;
 }
 
 .bulb {
@@ -247,36 +310,6 @@ onUnmounted(() => {
   margin: 0.375rem auto;
   border: 1px solid currentColor;
   border-radius: 50%;
-  content: '';
-}
-
-.fan {
-  position: relative;
-  width: 2.25rem;
-  height: 2.25rem;
-  border: 2px solid currentColor;
-  border-radius: 50%;
-}
-
-.fan > span {
-  position: absolute;
-  left: calc(50% - 0.28rem);
-  bottom: 50%;
-  width: 0.56rem;
-  height: 0.76rem;
-  border-radius: 75% 45% 65% 15%;
-  background: currentColor;
-  transform-origin: center bottom;
-}
-
-.fan > span:nth-child(2) { rotate: 120deg; }
-.fan > span:nth-child(3) { rotate: 240deg; }
-
-.fan::after {
-  position: absolute;
-  inset: calc(50% - 0.18rem);
-  border-radius: 50%;
-  background: currentColor;
   content: '';
 }
 </style>
