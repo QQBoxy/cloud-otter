@@ -19,6 +19,9 @@ const fanAvailable = ref<boolean>()
 const fanTarget = ref<boolean>()
 const fanFeedback = ref('')
 const lastButton = ref<VacuumButton | null>()
+const vacuumPending = ref(false)
+const vacuumFeedback = ref('')
+let vacuumLastSent: VacuumButton | undefined
 const error = ref('')
 const lightPowerDisabled = computed(() => !light.value?.online || light.value.on === null ||
   light.value.powerPending || lightPowerSending.value || !!error.value)
@@ -52,13 +55,19 @@ const fanNotice = computed(() => {
   return unavailable ? [fanFeedback.value, '暫時無法控制'].filter(Boolean).join(' · ') : fanFeedback.value
 })
 const vacuumRequest = computed(() => {
+  if (vacuumPending.value) return '送出中…'
+  if (vacuumFeedback.value) return vacuumFeedback.value
   switch (lastButton.value) {
     case 'start': return '已請求啟停'
     case 'dock': return '已請求回充'
-    default: return ''
+    default: return '尚無狀態回報'
   }
 })
-let events: EventSource | undefined
+let events: WebSocket | undefined
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let leaseTimer: ReturnType<typeof setTimeout> | undefined
+let reconnectDelayMs = 1_000
+let vacuumRequestNumber = 0
 let fanReportTimer: ReturnType<typeof setTimeout> | undefined
 
 async function toggleLightPower() {
@@ -96,6 +105,20 @@ async function commitBrightness(event: Event) {
   }
 }
 
+async function sendVacuumCommand(button: VacuumButton) {
+  if (vacuumPending.value) return
+  vacuumPending.value = true
+  vacuumLastSent = button
+  try {
+    await request(vacuum.commandsPath, 'POST', { button })
+    vacuumFeedback.value = button === 'start' ? '已送出啟停指令' : '已送出回充指令'
+  } catch (cause) {
+    vacuumFeedback.value = cause instanceof ApiError && cause.status !== 503 ? '無法送出指令' : '未確認是否送出'
+  } finally {
+    vacuumPending.value = false
+  }
+}
+
 function finishFanCommand(feedback = '') {
   clearTimeout(fanReportTimer)
   fanReportTimer = undefined
@@ -123,24 +146,55 @@ async function toggleFanPower() {
   }
 }
 
+async function refreshVacuum(socket: WebSocket) {
+  const sequence = ++vacuumRequestNumber
+  try {
+    const response = await fetch('/api/devices/vacuum')
+    if (!response.ok) return
+    const state = await response.json() as { id?: unknown; lastButton?: unknown }
+    if (events === socket && sequence === vacuumRequestNumber &&
+      state.id === vacuum.id && (state.lastButton === null || isVacuumButton(state.lastButton))) {
+      if (lastButton.value !== state.lastButton && vacuumLastSent !== state.lastButton) vacuumFeedback.value = ''
+      lastButton.value = state.lastButton
+    }
+  } catch {
+    // Keep the most recent button when this individual read is unavailable.
+  }
+}
+
 function start() {
   if (events || document.hidden) return
+  clearTimeout(reconnectTimer)
   if (light.value) error.value = '正在重新連線…'
-  const stream = new EventSource('/api/devices/events')
+  const url = new URL('/api/devices/events', location.href)
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const stream = new WebSocket(url)
   events = stream
+  stream.onopen = () => {
+    if (events !== stream) return
+    void refreshVacuum(stream)
+    // Refresh authentication before the Broker's five-minute viewer lease expires.
+    leaseTimer = setTimeout(() => stream.close(), 4 * 60_000)
+  }
   stream.onmessage = ({ data }) => {
     if (events !== stream) return
     try {
       const state = JSON.parse(data) as {
-        light?: Partial<NightLightState> & { id?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
-        fan?: { id?: unknown; on?: unknown }
+        type?: unknown; light?: Partial<NightLightState> & { id?: unknown }; fan?: { id?: unknown; on?: unknown }
       } | null
-      const button = state?.vacuum?.lastButton
+      if (state?.type === 'session-ended') {
+        stop()
+        error.value = '登入已失效，請重新登入。'
+        return
+      }
+      if (state?.type === 'vacuum') {
+        void refreshVacuum(stream)
+        return
+      }
       const lamp = state?.light
-      if (!state || lamp?.id !== nightLight.id || (lamp.on !== null && typeof lamp.on !== 'boolean') ||
+      if (state?.type !== 'devices' || lamp?.id !== nightLight.id || (lamp.on !== null && typeof lamp.on !== 'boolean') ||
         (lamp.brightness !== null && !isBrightness(lamp.brightness)) || typeof lamp.online !== 'boolean' ||
         typeof lamp.powerPending !== 'boolean' || typeof lamp.brightnessPending !== 'boolean' ||
-        state.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button)) ||
         state.fan?.id !== fan.id || (state.fan.on !== null && typeof state.fan.on !== 'boolean')) {
         throw new Error('Invalid device state')
       }
@@ -156,22 +210,35 @@ function start() {
         fanOn.value = state.fan.on
         if (fanReportTimer !== undefined && fanTarget.value === state.fan.on) finishFanCommand()
       }
-      lastButton.value = button
+      reconnectDelayMs = 1_000
       error.value = ''
     } catch {
       error.value = '無法讀取裝置狀態。'
     }
   }
   stream.onerror = () => {
-    if (events === stream) {
-      error.value = stream.readyState === EventSource.CLOSED ? '無法連線取得裝置狀態。' : '正在重新連線…'
+    if (events === stream) error.value = '無法連線取得裝置狀態。'
+  }
+  stream.onclose = ({ code }) => {
+    if (events !== stream) return
+    clearTimeout(leaseTimer)
+    events = undefined
+    if (code === 4003) {
+      error.value = '登入已失效，請重新登入。'
+      return
     }
+    error.value = '正在重新連線…'
+    reconnectTimer = setTimeout(start, reconnectDelayMs)
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000)
   }
 }
 
 function stop() {
-  events?.close()
+  clearTimeout(reconnectTimer)
+  clearTimeout(leaseTimer)
+  const stream = events
   events = undefined
+  stream?.close()
 }
 
 function visibilityChanged() {
@@ -219,13 +286,33 @@ onUnmounted(() => {
           aria-describedby="light-brightness-status" @input="previewBrightness" @change="commitBrightness">
         <span id="light-brightness-status" class="device-feedback" role="status">{{ lightBrightnessStatus }}</span>
       </section>
-      <section class="panel device" aria-labelledby="vacuum-heading">
-        <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
-        <div>
-          <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
-          <p role="status">停止</p>
-          <p class="vacuum-request">{{ vacuumRequest }}</p>
-        </div>
+      <section class="panel vacuum-card" aria-label="掃地機">
+        <button
+          type="button"
+          class="vacuum-start"
+          aria-label="掃地機啟停"
+          aria-describedby="vacuum-feedback"
+          :aria-disabled="vacuumPending"
+          @click="sendVacuumCommand('start')"
+        >
+          <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
+          <span class="device-details">
+            <span class="device-name">{{ vacuum.name }}</span>
+            <span id="vacuum-feedback" class="device-feedback">{{ vacuumRequest }}</span>
+          </span>
+          <svg class="device-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" aria-hidden="true">
+            <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="vacuum-dock"
+          aria-label="掃地機回充"
+          aria-describedby="vacuum-feedback"
+          :aria-disabled="vacuumPending"
+          @click="sendVacuumCommand('dock')"
+        >回充</button>
       </section>
       <button
         type="button"
@@ -250,6 +337,7 @@ onUnmounted(() => {
         </svg>
       </button>
     </div>
+    <span class="fan-announcement" role="status">{{ vacuumRequest }}</span>
     <span class="fan-announcement" role="status">{{ fanNotice || fanStatus }}</span>
     <p v-if="error" role="status">{{ error }}</p>
   </main>
@@ -265,10 +353,6 @@ onUnmounted(() => {
 @media (min-width: 64rem) {
   .device-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .device > div {
-    align-self: flex-start;
   }
 }
 
@@ -323,42 +407,55 @@ onUnmounted(() => {
   accent-color: var(--el-color-primary);
 }
 
-.device-details {
+.vacuum-card {
   display: grid;
-  line-height: 1.5;
+  grid-template-columns: minmax(0, 3fr) minmax(4rem, 1fr);
+  padding: 0;
 }
 
-.device-name {
-  font-size: 1.5rem;
-  font-weight: 700;
+.vacuum-card button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
-.device-feedback {
-  font-size: 0.875rem;
+.vacuum-card button[aria-disabled="true"] {
+  cursor: wait;
 }
 
-.device-power {
-  inline-size: 100%;
+.vacuum-card button:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -3px;
 }
 
-.device {
-  display: flex;
+@media (hover: hover) {
+  .vacuum-card button[aria-disabled="false"]:hover {
+    background: var(--navigation-active-background);
+  }
+}
+
+.vacuum-card button[aria-disabled="false"]:active {
+  background: var(--navigation-active-background);
+}
+
+.vacuum-start {
+  display: grid;
+  grid-template-columns: 2.25rem minmax(0, 1fr) 1.5rem;
   align-items: center;
   gap: 1.25rem;
+  text-align: start;
+  padding: var(--panel-padding);
+  border-start-start-radius: inherit;
+  border-end-start-radius: inherit;
 }
 
-.device h2,
-.device p {
-  margin: 0;
-}
-
-.device p {
-  line-height: 1.5;
-  margin-top: 0.35rem;
-}
-
-.vacuum-request {
-  min-block-size: 1lh;
+.vacuum-card .vacuum-dock {
+  border-inline-start: 1px solid var(--panel-border);
+  border-start-end-radius: inherit;
+  border-end-end-radius: inherit;
+  font-weight: 600;
 }
 
 .fan-card {
@@ -393,6 +490,24 @@ onUnmounted(() => {
 
 .fan-card:not([aria-pressed]) .fan-icon {
   opacity: 0.55;
+}
+
+.device-details {
+  display: grid;
+  line-height: 1.5;
+}
+
+.device-name {
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.device-feedback {
+  font-size: 0.875rem;
+}
+
+.device-power {
+  inline-size: 100%;
 }
 
 .fan-details {

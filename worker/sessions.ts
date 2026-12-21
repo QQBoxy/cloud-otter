@@ -4,6 +4,7 @@ import { and, eq, gt, gte, lt, lte, or } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono, type Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
+import { revokeDeviceEvents } from './broker.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
 import { takeLoginAttempt } from './login-limit.ts'
 import { passwordRecord, verifyPassword } from './password.ts'
@@ -91,6 +92,7 @@ sessions.post('/', async (c) => {
     db.delete(sessionTable).where(or(lte(sessionTable.expiresAt, now), eq(sessionTable.tokenHash, previousHash))),
     db.insert(sessionTable).values({ tokenHash: hash, username: admin.username, expiresAt: now + sessionAge * 1000 }),
   ])
+  if (previousHash) await revokeDeviceEvents(c.env, previousHash)
   setCookie(c, cookie, token, { ...cookieOptions, maxAge: sessionAge })
   c.header('Location', '/api/sessions/current')
   return c.body(null, 201)
@@ -119,6 +121,7 @@ sessions.post('/current/renewals', async (c) => {
 
 sessions.delete('/current', async (c) => {
   await drizzle(c.env.DB).delete(sessionTable).where(eq(sessionTable.tokenHash, c.get('tokenHash'))).run()
+  await revokeDeviceEvents(c.env, c.get('tokenHash'))
   deleteCookie(c, cookie, cookieOptions)
   return c.body(null, 204)
 })
