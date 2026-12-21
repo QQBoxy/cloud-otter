@@ -63,7 +63,11 @@ const vacuumRequest = computed(() => {
     default: return '尚無狀態回報'
   }
 })
-let events: EventSource | undefined
+let events: WebSocket | undefined
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let leaseTimer: ReturnType<typeof setTimeout> | undefined
+let reconnectDelayMs = 1_000
+let vacuumRequestNumber = 0
 let fanReportTimer: ReturnType<typeof setTimeout> | undefined
 
 async function toggleLightPower() {
@@ -142,24 +146,55 @@ async function toggleFanPower() {
   }
 }
 
+async function refreshVacuum(socket: WebSocket) {
+  const sequence = ++vacuumRequestNumber
+  try {
+    const response = await fetch('/api/devices/vacuum')
+    if (!response.ok) return
+    const state = await response.json() as { id?: unknown; lastButton?: unknown }
+    if (events === socket && sequence === vacuumRequestNumber &&
+      state.id === vacuum.id && (state.lastButton === null || isVacuumButton(state.lastButton))) {
+      if (lastButton.value !== state.lastButton && vacuumLastSent !== state.lastButton) vacuumFeedback.value = ''
+      lastButton.value = state.lastButton
+    }
+  } catch {
+    // Keep the most recent button when this individual read is unavailable.
+  }
+}
+
 function start() {
   if (events || document.hidden) return
+  clearTimeout(reconnectTimer)
   if (light.value) error.value = '正在重新連線…'
-  const stream = new EventSource('/api/devices/events')
+  const url = new URL('/api/devices/events', location.href)
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const stream = new WebSocket(url)
   events = stream
+  stream.onopen = () => {
+    if (events !== stream) return
+    void refreshVacuum(stream)
+    // Refresh authentication before the Broker's five-minute viewer lease expires.
+    leaseTimer = setTimeout(() => stream.close(), 4 * 60_000)
+  }
   stream.onmessage = ({ data }) => {
     if (events !== stream) return
     try {
       const state = JSON.parse(data) as {
-        light?: Partial<NightLightState> & { id?: unknown }; vacuum?: { id?: unknown; lastButton?: unknown }
-        fan?: { id?: unknown; on?: unknown }
+        type?: unknown; light?: Partial<NightLightState> & { id?: unknown }; fan?: { id?: unknown; on?: unknown }
       } | null
-      const button = state?.vacuum?.lastButton
+      if (state?.type === 'session-ended') {
+        stop()
+        error.value = '登入已失效，請重新登入。'
+        return
+      }
+      if (state?.type === 'vacuum') {
+        void refreshVacuum(stream)
+        return
+      }
       const lamp = state?.light
-      if (!state || lamp?.id !== nightLight.id || (lamp.on !== null && typeof lamp.on !== 'boolean') ||
+      if (state?.type !== 'devices' || lamp?.id !== nightLight.id || (lamp.on !== null && typeof lamp.on !== 'boolean') ||
         (lamp.brightness !== null && !isBrightness(lamp.brightness)) || typeof lamp.online !== 'boolean' ||
         typeof lamp.powerPending !== 'boolean' || typeof lamp.brightnessPending !== 'boolean' ||
-        state.vacuum?.id !== vacuum.id || (button !== null && !isVacuumButton(button)) ||
         state.fan?.id !== fan.id || (state.fan.on !== null && typeof state.fan.on !== 'boolean')) {
         throw new Error('Invalid device state')
       }
@@ -175,23 +210,35 @@ function start() {
         fanOn.value = state.fan.on
         if (fanReportTimer !== undefined && fanTarget.value === state.fan.on) finishFanCommand()
       }
-      if (lastButton.value !== button && vacuumLastSent !== button) vacuumFeedback.value = ''
-      lastButton.value = button
+      reconnectDelayMs = 1_000
       error.value = ''
     } catch {
       error.value = '無法讀取裝置狀態。'
     }
   }
   stream.onerror = () => {
-    if (events === stream) {
-      error.value = stream.readyState === EventSource.CLOSED ? '無法連線取得裝置狀態。' : '正在重新連線…'
+    if (events === stream) error.value = '無法連線取得裝置狀態。'
+  }
+  stream.onclose = ({ code }) => {
+    if (events !== stream) return
+    clearTimeout(leaseTimer)
+    events = undefined
+    if (code === 4003) {
+      error.value = '登入已失效，請重新登入。'
+      return
     }
+    error.value = '正在重新連線…'
+    reconnectTimer = setTimeout(start, reconnectDelayMs)
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000)
   }
 }
 
 function stop() {
-  events?.close()
+  clearTimeout(reconnectTimer)
+  clearTimeout(leaseTimer)
+  const stream = events
   events = undefined
+  stream?.close()
 }
 
 function visibilityChanged() {
