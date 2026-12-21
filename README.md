@@ -29,7 +29,8 @@ macOS 與 Windows 11 x64 都可使用下列流程。需要 Node.js 24 以上與 
    node -p "require('node:crypto').randomBytes(32).toString('hex')"
    ```
 
-4. 執行 `pnpm db:local` 套用 migration，再執行 `pnpm dev`，用瀏覽器開啟 [http://127.0.0.1:8787](http://127.0.0.1:8787)。
+4. 執行 `pnpm db:local` 套用 migration。在另一個終端機進入同層的 `otter-broker` repo，執行 `npm ci`，並在該 repo 的 `.dev.vars` 設定地端測試用的 `BROKER_TOKEN`。執行 `npx wrangler dev --local --port 8785` 啟動 Broker。
+5. 回海獺盒子執行 `pnpm dev`，用瀏覽器開啟 [http://127.0.0.1:8787](http://127.0.0.1:8787)。Wrangler 會透過本機的跨 Worker 綁定找到 Broker。
 
 ## 驗證
 
@@ -41,7 +42,7 @@ pnpm lint
 pnpm test
 ```
 
-整合測試會在暫存目錄啟動獨立的本機 Worker 和 D1，驗證共用帳本、跨月跨年和登入續期。瀏覽器驗收時，可用兩個不同的瀏覽器工作階段登入，確認公告排序與記帳資料共用。
+整合測試會在暫存目錄啟動獨立的本機 Worker 和 D1，驗證共用帳本、跨月跨年、登入續期，以及兩個 Worker 間的裝置控制與狀態推送。測試會自行啟動 Broker，預設從同層的 `otter-broker` repo 讀取程式碼，也可透過 `OTTER_BROKER_DIR` 指定路徑。瀏覽器驗收時，可用兩個不同的瀏覽器工作階段登入，確認公告排序與記帳資料共用。
 
 ## 加入主畫面
 
@@ -71,6 +72,12 @@ node --input-type=module -e "import { generateKeyPairSync } from 'node:crypto'; 
 - `POST /api/transactions` 新增一筆支出。送出 `name` 品項和 `price` 金額（新台幣元，最多兩位小數），以及 `occurredAt` 含時區的 ISO 8601 交易時間，精度至毫秒。
 - `GET`、`PATCH`、`DELETE /api/transactions/:id` 分別讀取、修改、刪除個別支出。
 - 呼叫 API 須先登入。寫入需帶同源的 `Origin`，API 用戶端可另外呼叫 `POST /api/sessions/current/renewals` 更新目前的登入效期。
+
+## 裝置整合
+
+海獺盒子透過 `OTTER_BROKER` 綁定呼叫獨立的 Otter Broker。裝置頁登入後使用同源的唯讀 WebSocket 接收電風扇與小夜燈狀態。掃地機的最後一筆操作仍從 D1 讀取。
+
+跨 repo 變更需先讓 Otter Broker 的相容版本上線，再合併海獺盒子的 PR。切換後可在 Cloudflare 用量頁確認舊的 `FanBroker` 和 `NightLightBroker` 不再累積 duration。
 
 ## Release Notes
 

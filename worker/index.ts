@@ -4,11 +4,9 @@ import { legacyLedgerPath, pages, transactionPage } from '../shared/pages.ts'
 import { requireSession } from './access.ts'
 import { announcements } from './announcements.ts'
 import { devices } from './devices.ts'
-import { fanBroker } from './fan-broker.ts'
 import { googleHome } from './google-home.ts'
 import { googleOAuth } from './google-oauth.ts'
 import type { WorkerEnv } from './http.ts'
-import { nightLightBroker } from './night-light-broker.ts'
 import { pushSubscriptions } from './push.ts'
 import { reminders, sendDueReminders } from './reminders.ts'
 import { sessions } from './sessions.ts'
@@ -63,15 +61,11 @@ app.get('*', (c) => c.req.path.startsWith('/api/')
 app.onError((_error, c) => c.json({ error: '服務暫時無法使用，請稍後再試。' }, 500))
 
 export { ReminderSchedule } from './reminders.ts'
-export { VacuumPublisher } from './vacuum-broker.ts'
-export { FanBroker } from './fan-broker.ts'
-export { NightLightBroker } from './night-light-broker.ts'
+export { FanBroker, NightLightBroker, VacuumPublisher } from './retired-brokers.ts'
 
 export default {
   fetch: app.fetch,
-  async scheduled(controller, env, ctx) {
-    ctx.waitUntil(fanBroker(env).start())
-    ctx.waitUntil(nightLightBroker(env).start())
+  async scheduled(controller, env) {
     await sendDueReminders(env, controller.scheduledTime)
   },
 } satisfies ExportedHandler<WorkerEnv['Bindings']>
