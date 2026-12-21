@@ -27,9 +27,7 @@
   "triggers": { "crons": ["* * * * *"] },
   "durable_objects": { "bindings": [
     { "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" },
-    { "name": "VACUUM_PUBLISHER", "class_name": "VacuumPublisher" },
-    { "name": "FAN_BROKER", "class_name": "FanBroker" },
-    { "name": "NIGHT_LIGHT_BROKER", "class_name": "NightLightBroker" }
+    { "name": "OTTER_BROKER", "class_name": "Broker", "script_name": "otter-broker" }
   ] },
   "migrations": [
     { "tag": "reminder-schedule-v1", "new_sqlite_classes": ["ReminderSchedule"] },
@@ -41,9 +39,7 @@
     "production": {
       "durable_objects": { "bindings": [
         { "name": "REMINDER_SCHEDULE", "class_name": "ReminderSchedule" },
-        { "name": "VACUUM_PUBLISHER", "class_name": "VacuumPublisher" },
-        { "name": "FAN_BROKER", "class_name": "FanBroker" },
-        { "name": "NIGHT_LIGHT_BROKER", "class_name": "NightLightBroker" }
+        { "name": "OTTER_BROKER", "class_name": "Broker", "script_name": "otter-broker" }
       ] },
       "triggers": { "crons": ["* * * * *"] },
       "workers_dev": false,

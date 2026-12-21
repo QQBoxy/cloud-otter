@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { once } from 'node:events'
+import { request as httpRequest } from 'node:http'
 import { createECDH, createHmac, randomBytes } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { isDeepStrictEqual, promisify } from 'node:util'
+import { promisify } from 'node:util'
 import { unstable_startWorker } from 'wrangler'
 import { fan as fanDevice } from '../shared/fan.ts'
 import type { TransactionPage, YearSummary } from '../shared/ledger.ts'
@@ -16,7 +18,6 @@ import { familyMenuPage } from '../shared/pages.ts'
 import { pushSubscriptionId, type Reminder } from '../shared/reminders.ts'
 import '../scripts/dev-env.ts'
 import { MAX_ANNOUNCEMENTS } from '../worker/announcement-input.ts'
-import { nightLightTopics } from '../worker/night-light-topics.ts'
 import { hashPassword } from '../worker/password.ts'
 
 const run = promisify(execFile)
@@ -31,10 +32,40 @@ const sessionKey = 'ab'.repeat(32)
 const googleSecret = randomBytes(32).toString('hex')
 const brokerToken = randomBytes(32).toString('hex')
 const lightTopics = [
-  { ...nightLightTopics.power, query: 'getPower', report: 'powerState' },
-  { ...nightLightTopics.brightness, query: 'getBrightness', report: 'brightnessState' },
-] as const
+  { input: 'nightlight/switch/inTopic', output: 'nightlight/switch/outTopic', query: 'getPower', report: 'powerState' },
+  { input: 'nightlight/brightness/inTopic', output: 'nightlight/brightness/outTopic', query: 'getBrightness', report: 'brightnessState' },
+]
+const fanTopics = [{ input: 'duckfan/power/inTopic', output: 'duckfan/power/outTopic', query: 'getPower', report: 'powerState' }]
 const testPushEndpoint = 'https://fcm.googleapis.com/fcm/send/test-device'
+
+type Frame = {
+  type: string; topic?: string; deliveryId?: number
+  payload?: { type?: string; value?: number; action?: string }
+  light?: unknown; fan?: unknown
+}
+
+async function openSocket(url: URL, headers: Record<string, string>) {
+  url.protocol = 'ws:'
+  const NodeWebSocket = WebSocket as unknown as new (url: URL, options: { headers: Record<string, string> }) => WebSocket
+  const socket = new NodeWebSocket(url, { headers })
+  const frames: Frame[] = []
+  socket.addEventListener('message', (event) => frames.push(JSON.parse(event.data) as Frame))
+  await once(socket, 'open', { signal: AbortSignal.timeout(5_000) })
+  return {
+    socket,
+    frames,
+    send: (frame: object) => socket.send(JSON.stringify(frame)),
+    async next(matches: (frame: Frame) => boolean) {
+      const deadline = Date.now() + 6_000
+      while (Date.now() < deadline) {
+        const index = frames.findIndex(matches)
+        if (index >= 0) return frames.splice(index, 1)[0]!
+        await delay(15)
+      }
+      assert.fail('Expected WebSocket frame. Received: ' + JSON.stringify(frames))
+    },
+  }
+}
 
 test('The transaction migration preserves old rows, price precision and issued IDs', async () => {
   const db = new DatabaseSync(':memory:')
@@ -62,10 +93,11 @@ test('The transaction migration preserves old rows, price precision and issued I
   }
 })
 
-test('Worker protects assets and two administrators share announcements and expenses', { timeout: 60_000 }, async (t) => {
+test('Worker protects assets and two administrators share announcements and expenses', { timeout: 90_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'cloud-otter-test-'))
   const envFile = join(directory, 'test.env')
   const state = join(directory, 'state')
+  const registry = join(directory, 'registry')
   let worker: Awaited<ReturnType<typeof unstable_startWorker>> | undefined = undefined
   t.after(async () => {
     try {
@@ -87,8 +119,6 @@ test('Worker protects assets and two administrators share announcements and expe
     'GOOGLE_HOME_PROJECT_ID=otter-test',
     'GOOGLE_HOME_CLIENT_ID=otter-client',
     'GOOGLE_HOME_CLIENT_SECRET=' + googleSecret,
-    'BROKER_URL=wss://broker-test.invalid/v1/ws',
-    'BROKER_TOKEN=' + brokerToken,
     'VAPID_PUBLIC_KEY=' + vapid.getPublicKey().toString('base64url'),
     'VAPID_PRIVATE_KEY=' + vapid.getPrivateKey().toString('base64url'),
   ].join('\n'), { mode: 0o600 })
@@ -108,144 +138,12 @@ test('Worker protects assets and two administrators share announcements and expe
 
   const entrypoint = join(directory, 'worker.ts')
   await writeFile(entrypoint, `
-    export { ReminderSchedule } from ${JSON.stringify(resolve('worker/index.ts'))}
-    import worker, { FanBroker as Fan, NightLightBroker as NightLight, VacuumPublisher as Publisher } from ${JSON.stringify(resolve('worker/index.ts'))}
-    const lightTopics = ${JSON.stringify(lightTopics)}
-    const light = { power: [0, 255], frames: [], reports: true, reject: false, deliveryId: 0 }
-    let lightSocket
-    const sendLight = (frame) => lightSocket.send(JSON.stringify(frame))
-    const reportLight = (index, snapshot) => {
-      const { output, report } = lightTopics[index]
-      sendLight({
-        type: 'message', topic: output, deliveryId: ++light.deliveryId,
-        payload: { value: light.power[index], ...(snapshot && { type: report }) },
-      })
-    }
-    export class NightLightBroker extends NightLight {
-      async fixtures(mode) {
-        if (mode === 'start') await this.start()
-        if (mode === 'silent') light.reports = false
-        if (mode === 'reporting') light.reports = true
-        if (mode === 'snapshot') reportLight(0, true)
-        if (mode === 'reject') light.reject = true
-        if (mode === 'accept') light.reject = false
-        if (mode === 'close') lightSocket.close(1000)
-        return light.frames
-      }
-    }
+    export { ReminderSchedule, FanBroker, NightLightBroker, VacuumPublisher } from ${JSON.stringify(resolve('worker/index.ts'))}
+    import worker from ${JSON.stringify(resolve('worker/index.ts'))}
     const pushCounts = { first: 0, second: 0 }
-    const broker = { mode: 'published', handshakes: [], frames: [], logs: [] }
-    const fanBroker = { frames: [], reports: true, reject: false, logs: [] }
-    let fanSocket
-    let fanDeliveryId = 0
-    const fanInTopic = 'duckfan/power/inTopic'
-    const fanOutTopic = 'duckfan/power/outTopic'
-    const fanPublished = (socket) => socket.send(JSON.stringify({ type: 'published', topic: fanInTopic }))
-    const fanSubscribed = (socket, topic) => socket.send(JSON.stringify({ type: 'subscribed', topic }))
-    const fanReport = (payload, topic = fanOutTopic, deliveryId = ++fanDeliveryId) => fanSocket.send(JSON.stringify({
-      type: 'message', topic, payload, deliveryId,
-    }))
-    const info = console.info.bind(console)
-    console.info = (entry, ...rest) => {
-      if (entry?.event === 'vacuum_control') broker.logs.push(entry)
-      if (entry?.event === 'fan_broker') fanBroker.logs.push(entry)
-      info(entry, ...rest)
-    }
-    export class VacuumPublisher extends Publisher {
-      fixtures(mode) {
-        if (mode) broker.mode = mode
-        return broker
-      }
-    }
-    export class FanBroker extends Fan {
-      async fixtures(mode) {
-        if (mode === 'logs') return fanBroker.logs
-        if (mode === 'start') await this.start()
-        if (mode === 'silent') fanBroker.reports = false
-        if (mode === 'reporting') fanBroker.reports = true
-        if (mode === 'reject') fanBroker.reject = true
-        if (mode === 'query-published') fanPublished(fanSocket)
-        if (mode === 'duplicate-subscription') fanSubscribed(fanSocket, fanOutTopic)
-        if (mode === 'invalid') fanReport({ type: 'powerState', value: '1' })
-        if (mode === 'wrong-topic') fanReport({ type: 'powerState', value: 1 }, 'other/power/outTopic')
-        if (mode === 'invalid-delivery') {
-          for (const id of [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-            fanReport({ type: 'powerState', value: 1 }, fanOutTopic, id)
-          }
-        }
-        if (mode === 'state-on') fanReport({ type: 'powerState', value: 1 })
-        if (mode === 'state-off') fanReport({ type: 'powerState', value: 0 })
-        if (mode === 'manual-off') fanReport({ value: 0 })
-        if (mode === 'close') fanSocket.close(1000)
-        return fanBroker.frames
-      }
-    }
     const fetch = globalThis.fetch.bind(globalThis)
     globalThis.fetch = async (url, init) => {
       const headers = new Headers(init?.headers)
-      if (headers.get('upgrade') === 'websocket') {
-        const authenticated = url === 'https://broker-test.invalid/v1/ws' &&
-          headers.get('authorization') === 'Bearer ' + ${JSON.stringify(brokerToken)}
-        const clientId = headers.get('x-client-id')
-        if (authenticated && clientId === 'cloud-otter-night-light') {
-          if (light.reject) return new Response(null, { status: 401 })
-          const [client, server] = Object.values(new WebSocketPair())
-          lightSocket = server
-          server.accept()
-          server.addEventListener('message', ({ data }) => {
-            const frame = JSON.parse(data)
-            light.frames.push(frame)
-            if (frame.type === 'subscribe' && lightTopics.some(({ output }) => output === frame.topic)) {
-              sendLight({ type: 'subscribed', topic: frame.topic })
-            }
-            const index = lightTopics.findIndex(({ input }) => input === frame.topic)
-            if (index < 0) return
-            sendLight({ type: 'published', topic: frame.topic })
-            if (frame.payload.type === lightTopics[index].query) {
-              reportLight(index, true)
-            } else {
-              light.power[index] = frame.payload.value
-              if (light.reports || index === 1) reportLight(index, false)
-            }
-          })
-          sendLight({ type: 'ready' })
-          return new Response(null, { status: 101, webSocket: client })
-        }
-        if (authenticated && clientId === 'cloud-otter-fan') {
-          if (fanBroker.reject) return new Response(null, { status: 503 })
-          const [client, server] = Object.values(new WebSocketPair())
-          fanSocket = server
-          server.accept()
-          server.addEventListener('message', ({ data }) => {
-            const frame = JSON.parse(data)
-            fanBroker.frames.push(frame)
-            if (frame.type === 'subscribe') {
-              fanSubscribed(server, frame.topic)
-              fanSubscribed(server, frame.topic)
-            }
-            if (frame.topic === fanInTopic && frame.payload.type !== 'getPower') {
-              fanPublished(server)
-              if (fanBroker.reports) fanReport({ value: frame.payload.value })
-            }
-          })
-          server.send(JSON.stringify({ type: 'ready' }))
-          return new Response(null, { status: 101, webSocket: client })
-        }
-        const valid = authenticated && clientId === 'cloud-otter'
-        const mode = broker.mode
-        broker.handshakes.push({ valid, mode })
-        if (!valid || mode === 'reject') return new Response(null, { status: 401 })
-        const [client, server] = Object.values(new WebSocketPair())
-        server.accept()
-        server.addEventListener('message', ({ data }) => {
-          const frame = JSON.parse(data)
-          broker.frames.push(frame)
-          if (mode === 'published') server.send(JSON.stringify({ type: 'published', topic: frame.topic }))
-          if (mode === 'silent') server.send(JSON.stringify({ type: 'published', topic: 'other/topic' }))
-        })
-        server.send(JSON.stringify({ type: 'ready' }))
-        return new Response(null, { status: 101, webSocket: client })
-      }
       const recipient = url === ${JSON.stringify(testPushEndpoint)} ? 'first'
         : url === ${JSON.stringify(testPushEndpoint + '-second')} ? 'second' : null
       if (!recipient) return fetch(url, init)
@@ -266,23 +164,23 @@ test('Worker protects assets and two administrators share announcements and expe
           await env.DB.prepare(fixtures[path]).run()
           return new Response(null, { status: 204 })
         }
-        if (path === '/__test/vacuum/broker') {
-          const mode = new URL(request.url).searchParams.get('mode')
-          return Response.json(await env.VACUUM_PUBLISHER.getByName('cloud-otter').fixtures(mode))
-        }
-        if (path === '/__test/night-light/broker') {
-          const mode = new URL(request.url).searchParams.get('mode')
-          return Response.json(await env.NIGHT_LIGHT_BROKER.getByName('night-light').fixtures(mode))
-        }
-        if (path === '/__test/fan/broker') {
-          const mode = new URL(request.url).searchParams.get('mode')
-          return Response.json(await env.FAN_BROKER.getByName('cloud-otter-fan').fixtures(mode))
-        }
         if (new URL(request.url).pathname === '/__test/push-counts') return Response.json(pushCounts)
         return worker.fetch(request, env, ctx)
       },
     }
   `)
+  const brokerEnv = join(directory, 'broker.env')
+  await writeFile(brokerEnv, 'BROKER_TOKEN=' + brokerToken, { mode: 0o600 })
+  const topicBroker = await unstable_startWorker({
+    config: resolve(process.env.OTTER_BROKER_DIR ?? '../otter-broker', 'wrangler.jsonc'),
+    envFiles: [brokerEnv],
+    dev: {
+      remote: false, server: { hostname: '127.0.0.1', port: 0 }, inspector: { port: 0 },
+      persist: false, logLevel: 'warn', registry,
+    },
+  })
+  t.after(() => topicBroker.dispose())
+  const brokerOrigin = await topicBroker.url
   worker = await unstable_startWorker({
     config: 'wrangler.jsonc',
     entrypoint,
@@ -293,6 +191,7 @@ test('Worker protects assets and two administrators share announcements and expe
       inspector: { port: 0 },
       persist: state,
       logLevel: 'warn',
+      registry,
     },
   })
   const origin = (await worker.url).origin
@@ -434,10 +333,44 @@ test('Worker protects assets and two administrators share announcements and expe
       assert.equal(response.headers.get('cache-control'), 'no-store')
       assert.deepEqual((await response.json() as { light: object }).light, lampState(on, brightness))
     }
-    const lightFrames = async (mode = '') => {
-      const response = await request('/__test/night-light/broker?mode=' + mode)
-      assert.equal(response.status, 200)
-      return await response.json() as { type?: string; topic: string; payload?: object }[]
+    type Socket = Awaited<ReturnType<typeof openSocket>>
+    const sockets: WebSocket[] = []
+    t.after(() => sockets.forEach(socket => socket.close()))
+    const joinBroker = async (id: string) => {
+      const connection = await openSocket(new URL('/v1/ws', brokerOrigin), {
+        Authorization: 'Bearer ' + brokerToken, 'X-Client-ID': id,
+      })
+      sockets.push(connection.socket)
+      await connection.next(frame => frame.type === 'ready')
+      return connection
+    }
+    const emulate = async (id: string, topics: typeof lightTopics, values: number[]) => {
+      const connection = await joinBroker(id)
+      const device = {
+        ...connection,
+        silentPower: false,
+        report(index: number, value: number, snapshot = false) {
+          values[index] = value
+          const { output, report } = topics[index]!
+          connection.send({ topic: output, payload: { value, ...(snapshot && { type: report }) } })
+        },
+      }
+      connection.socket.addEventListener('message', (event) => {
+        const frame = JSON.parse(event.data) as Frame
+        if (frame.type !== 'message') return
+        const index = topics.findIndex(topic => topic.input === frame.topic)
+        if (index < 0) return
+        if (frame.payload?.type === topics[index]!.query) device.report(index, values[index]!, true)
+        if (typeof frame.payload?.value === 'number' && (index !== 0 || !device.silentPower)) {
+          device.report(index, frame.payload.value)
+        }
+        connection.send({ type: 'ack', topic: frame.topic, deliveryId: frame.deliveryId })
+      })
+      for (const topic of topics) connection.send({ type: 'subscribe', topic: topic.input })
+      for (const topic of topics) {
+        await connection.next(frame => frame.type === 'message' && frame.topic === topic.input && frame.payload?.type === topic.query)
+      }
+      return device
     }
     const eventually = async (check: () => Promise<void>) => {
       for (let attempt = 0; attempt < 39; attempt++) {
@@ -548,14 +481,9 @@ test('Worker protects assets and two administrators share announcements and expe
         [light.id]: { online: false, status: 'OFFLINE' }, 'test-light': missing,
       } },
     })
-    await lightFrames('start')
+    const lightValues = [0, 255]
+    let lampDevice = await emulate('firmware-light', lightTopics, lightValues)
     await eventually(() => lamp(false))
-    for (const { input, output, query } of lightTopics) {
-      const frames = await lightFrames()
-      assert.ok(frames.some((frame) => isDeepStrictEqual(frame, { type: 'subscribe', topic: output })))
-      assert.ok(frames.some((frame) => isDeepStrictEqual(frame, { topic: input, payload: { type: query } })))
-      assert.ok(frames.some((frame) => frame.type === 'ack' && frame.topic === output))
-    }
     for (const on of [true, true, false]) {
       const response = await execute(on)
       assert.equal(response.status, 200)
@@ -596,334 +524,147 @@ test('Worker protects assets and two administrators share announcements and expe
         : { ids: [vacuum.id], status: 'ERROR', errorCode: 'functionNotSupported' },
       ] } })
     }
-    type BrokerSnapshot = {
-      handshakes: { valid: boolean; mode: string }[]
-      frames: object[]
-      logs: { requestId: string; result: string; reason?: string }[]
+    const vacuumDevice = await joinBroker('firmware-vacuum')
+    const vacuumTopic = 'vacuum/control/inTopic'
+    vacuumDevice.send({ type: 'subscribe', topic: vacuumTopic })
+    await vacuumDevice.next(frame => frame.type === 'subscribed' && frame.topic === vacuumTopic)
+    const nextVacuum = async (action: string) => {
+      const frame = await vacuumDevice.next(frame => frame.type === 'message' && frame.topic === vacuumTopic)
+      assert.deepEqual(frame.payload, { action })
+      vacuumDevice.send({ type: 'ack', topic: vacuumTopic, deliveryId: frame.deliveryId })
     }
-    const brokerSnapshot = async (mode?: string): Promise<BrokerSnapshot> => {
-      const response = await request('/__test/vacuum/broker' + (mode ? '?mode=' + mode : ''))
-      assert.equal(response.status, 200)
-      return response.json()
-    }
-    const waitForBroker = async (requestId: string, result: string, reason?: string) => {
-      const deadline = Date.now() + 8_000
-      do {
-        const broker = await brokerSnapshot()
-        if (broker.logs.some((log) =>
-          log.requestId === requestId && log.result === result && log.reason === reason)) return broker
-        await delay(25)
-      } while (Date.now() < deadline)
-      assert.fail('Missing broker log for ' + requestId + ': ' + result)
-    }
-    const frame = (action: string) => ({ topic: 'vacuum/control/inTopic', payload: { action } })
     await vacuumState(null)
     const concurrentReplays = await Promise.all([
       executeVacuum('start-vacuum', startCleaning), executeVacuum('start-vacuum', startCleaning),
     ])
     for (const response of concurrentReplays) await vacuumResult('start-vacuum', response)
-    await waitForBroker('start-vacuum', 'published')
+    await nextVacuum('toggle')
     await vacuumState('start')
     await vacuumResult('conflicting-buttons', await executeVacuum('conflicting-buttons', returnToDock, startCleaning), false)
-    await vacuumState('start')
     await vacuumResult('dock-vacuum', await executeVacuum('dock-vacuum', returnToDock))
-    await vacuumState('dock')
+    await nextVacuum('dock')
     await vacuumResult('start-vacuum', await executeVacuum('start-vacuum', startCleaning))
     await vacuumState('dock')
-    const stopCleaning = { ...startCleaning, params: { start: false } }
-    await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', stopCleaning))
-    await vacuumState('start')
-    await vacuumResult('dock-again', await executeVacuum('dock-again', returnToDock))
-    await vacuumResult('stop-vacuum', await executeVacuum('stop-vacuum', stopCleaning))
-    await vacuumState('dock')
-    const published = await waitForBroker('dock-again', 'published')
-    assert.deepEqual(published.frames, [frame('toggle'), frame('dock'), frame('toggle'), frame('dock')])
-    assert.deepEqual(published.handshakes, Array.from({ length: 4 }, () => ({ valid: true, mode: 'published' })))
 
-    await brokerSnapshot('reject')
-    await vacuumResult('rejected-by-broker', await executeVacuum('rejected-by-broker', returnToDock))
-    await waitForBroker('rejected-by-broker', 'unconfirmed', 'handshake_rejected')
-    await brokerSnapshot('silent')
-    await vacuumResult('missing-receipt', await executeVacuum('missing-receipt', stopCleaning))
-    const attempted = await waitForBroker('missing-receipt', 'attempted')
-    assert.ok(!attempted.logs.some((log) => log.requestId === 'missing-receipt' && log.result === 'unconfirmed'))
-    await brokerSnapshot('published')
-    await vacuumResult('queued-dock', await executeVacuum('queued-dock', returnToDock))
-    assert.deepEqual((await brokerSnapshot()).frames, [...published.frames, frame('toggle')])
-    const timedOut = await waitForBroker('missing-receipt', 'unconfirmed', 'timeout')
-    assert.ok(!timedOut.logs.some((log) => log.requestId === 'missing-receipt' && log.result === 'published'))
-    const queued = await waitForBroker('queued-dock', 'published')
-    await vacuumResult('missing-receipt', await executeVacuum('missing-receipt', stopCleaning))
-    await vacuumState('dock')
-    assert.deepEqual(queued.frames, [...published.frames, frame('toggle'), frame('dock')])
-    assert.deepEqual((await brokerSnapshot()).handshakes, [
-      ...published.handshakes, { valid: true, mode: 'reject' }, { valid: true, mode: 'silent' },
-      { valid: true, mode: 'published' },
-    ])
-
-    const fanFrames = async (mode = '') => {
-      const response = await request('/__test/fan/broker?mode=' + mode)
-      assert.equal(response.status, 200)
-      return await response.json() as object[]
-    }
-    const queryFan = async () => {
-      const response = await fulfill('QUERY', { devices: [fan] })
-      assert.equal(response.status, 200)
-      return (await response.json() as { payload: { devices: Record<string, object> } }).payload.devices[fan.id]
-    }
-    const executeFan = async (on: unknown) => {
-      const response = await fulfill('EXECUTE', { commands: [{ devices: [fan], execution: [onOff(on)] }] })
-      assert.equal(response.status, 200, await response.clone().text())
-      return (await response.json() as { payload: { commands: object[] } }).payload.commands[0]
-    }
-    const fanState = (on: boolean) => ({ on, online: true, status: 'SUCCESS' })
-    const inTopic = 'duckfan/power/inTopic'
-    const outTopic = 'duckfan/power/outTopic'
-    const subscribe = { type: 'subscribe', topic: outTopic }
-    const getPower = { topic: inTopic, payload: { type: 'getPower' } }
-    const setPower = (value: 0 | 1) => ({ topic: inTopic, payload: { value } })
-    const ack = (deliveryId: number) => ({ type: 'ack', topic: outTopic, deliveryId })
-    const offline = { online: false, status: 'OFFLINE' }
-    const waitForFan = async (expected: object) => {
-      for (let attempt = 0; attempt < 20; attempt++) {
-        const state = await queryFan()
-        if (isDeepStrictEqual(state, expected)) return
-        await delay(25)
-      }
-      assert.deepEqual(await queryFan(), expected)
-    }
-    const waitForFanFrames = async (expected: object[]) => {
-      for (let attempt = 0; attempt < 20; attempt++) {
-        const frames = await fanFrames()
-        if (frames.length >= expected.length) return assert.deepEqual(frames, expected)
-        await delay(25)
-      }
-      assert.deepEqual(await fanFrames(), expected)
-    }
-    const initialFanFrames = [subscribe, getPower]
-    const started = fanFrames('start')
-    await waitForFanFrames(initialFanFrames)
-    assert.deepEqual(await queryFan(), offline)
-    await fanFrames('state-off')
-    await waitForFan(fanState(false))
-    await waitForFanFrames([...initialFanFrames, ack(1)])
-    await fanFrames('query-published')
-    await started
-    const fanLogsResponse = await request('/__test/fan/broker?mode=logs')
-    assert.equal(fanLogsResponse.status, 200)
-    const fanLogs = await fanLogsResponse.json() as { connectionId: string }[]
-    const connectionId = fanLogs[0]?.connectionId
-    assert.ok(connectionId)
-    const log = { event: 'fan_broker', connectionId }
-    assert.deepEqual(fanLogs, [
-      { ...log, stage: 'handshake', result: 'upgraded' },
-      { ...log, stage: 'subscribe_sent', topic: outTopic },
-      { ...log, stage: 'subscribed', topic: outTopic },
-      { ...log, stage: 'get_power_sent', topic: inTopic },
-      { ...log, stage: 'power_state_received', topic: outTopic, deliveryId: 1, value: 0 },
-      { ...log, stage: 'power_state_stored', topic: outTopic, deliveryId: 1, value: 0 },
-      { ...log, stage: 'get_power_published', topic: inTopic },
-    ])
-    await fanFrames('duplicate-subscription')
-    assert.deepEqual(await executeFan('true'), { ids: [fan.id], status: 'ERROR', errorCode: 'functionNotSupported' })
-    for (const on of [true, false]) {
-      assert.deepEqual(await executeFan(on), { ids: [fan.id], status: 'SUCCESS', states: { on, online: true } })
-      assert.deepEqual(await queryFan(), fanState(on))
-    }
-    const confirmedFanFrames = [...initialFanFrames, ack(1), setPower(1), ack(2), setPower(0), ack(3)]
-    await waitForFanFrames(confirmedFanFrames)
-    await fanFrames('invalid')
-    await fanFrames('wrong-topic')
-    await fanFrames('invalid-delivery')
-    assert.deepEqual(await queryFan(), fanState(false))
-    await fanFrames('silent')
-    const pending = executeFan(true)
-    const pendingFanFrames = [...confirmedFanFrames, ack(4), setPower(1)]
-    await waitForFanFrames(pendingFanFrames)
-    await fanFrames('state-on')
-    await waitForFan(fanState(true))
-    await waitForFanFrames([...pendingFanFrames, ack(6)])
-    assert.deepEqual(await pending, { ids: [fan.id], status: 'PENDING' })
-    const appDevices = await (await status('/api/devices', 200, second)).json() as { fan: object }
-    assert.deepEqual(appDevices.fan, { ...fan, on: true })
+    assert.ok(first && second)
     const eventsPath = '/api/devices/events'
     await status(eventsPath, 401)
-    const openDeviceEvents = async (cookie: string) => {
-      const connection = new AbortController()
-      const response = await fetch(origin + eventsPath, {
-        headers: { Cookie: cookie, Accept: 'text/event-stream' },
-        signal: AbortSignal.any([connection.signal, AbortSignal.timeout(10_000)]),
+    await status(eventsPath, 426, second)
+    const wrongOrigin = await new Promise<number | undefined>((resolve, reject) => {
+      const req = httpRequest(origin + eventsPath, {
+        headers: { Cookie: second, Origin: 'https://other.invalid', Connection: 'Upgrade', Upgrade: 'websocket' },
+      }, (response) => {
+        response.resume()
+        resolve(response.statusCode)
       })
-      assert.equal(response.status, 200)
-      assert.match(response.headers.get('content-type') ?? '', /^text\/event-stream/)
-      assert.equal(response.headers.get('cache-control'), 'no-store')
-      const reader = response.body!.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      return {
-        close: () => connection.abort(),
-        async next() {
-          while (!buffer.includes('\n\n')) {
-            const { done, value } = await reader.read()
-            assert.equal(done, false, 'SSE closed before sending a device snapshot')
-            buffer += decoder.decode(value, { stream: true })
-          }
-          const end = buffer.indexOf('\n\n')
-          const event = buffer.slice(0, end)
-          buffer = buffer.slice(end + 2)
-          assert.match(event, /^data: /)
-          return JSON.parse(event.slice(6))
-        },
-      }
-    }
-    const snapshot = (on: boolean, lastButton: 'start' | 'dock', fanOn: boolean | null) => ({
-      light: lampState(on), vacuum: { ...vacuum, lastButton }, fan: { ...fan, on: fanOn },
+      req.once('error', reject)
+      req.end()
     })
+    assert.equal(wrongOrigin, 403)
+    const openDeviceEvents = async (cookie: string) => {
+      const connection = await openSocket(new URL(eventsPath, origin), { Cookie: cookie, Origin: origin })
+      sockets.push(connection.socket)
+      return connection
+    }
+    const expectState = async (connection: Socket, predicate: (frame: Frame) => boolean) =>
+      await connection.next(frame => frame.type === 'devices' && predicate(frame))
+    const expectLight = async (connection: Socket, on: boolean | null, brightness = 255, powerPending = false) => {
+      const state = lampState(on, on === null ? null : brightness, powerPending)
+      const expected = (frame: Frame) => JSON.stringify(frame.light) === JSON.stringify({
+        id: state.id, online: state.online, on: state.on, brightness: state.brightness,
+        powerPending: state.powerPending, brightnessPending: state.brightnessPending,
+      })
+      await expectState(connection, expected)
+    }
+    const events = await openDeviceEvents(second)
+    const otherEvents = await openDeviceEvents(first)
+    await expectLight(events, false)
+    await expectLight(otherEvents, false)
     const setLight = (on: boolean) => request(nightLight.powerPath, 'PUT', second, { on })
     const setBrightness = (brightness: unknown) => request(nightLight.brightnessPath, 'PUT', second, { brightness })
-    const brightnessAbsolute = (brightness: unknown) => ({
-      command: 'action.devices.commands.BrightnessAbsolute', params: { brightness },
-    })
+    const brightnessAbsolute = (brightness: unknown) => ({ command: 'action.devices.commands.BrightnessAbsolute', params: { brightness } })
     const executeLight = async (...execution: object[]) => {
       const response = await fulfill('EXECUTE', { commands: [{ devices: [light], execution }] })
       assert.equal(response.status, 200)
       return (await response.json() as { payload: { commands: object[] } }).payload.commands[0]
     }
-    const lightResult = (on: boolean, brightness: number) => ({
-      ids: [light.id], status: 'SUCCESS', states: { online: true, on, brightness },
-    })
     assert.equal((await request(nightLight.powerPath, 'PUT', undefined, { on: true })).status, 401)
     assert.equal((await request(nightLight.brightnessPath, 'PUT', second, { brightness: 0 }, 'https://other.invalid')).status, 403)
     assert.equal((await request(nightLight.powerPath, 'PUT', second, { on: 1 })).status, 400)
-    const beforeInvalid = await lightFrames()
     for (const value of [-1, 256, 1.5, '128']) assert.equal((await setBrightness(value)).status, 400)
+
+    assert.equal((await setBrightness(0)).status, 204)
+    await expectLight(events, false, 0)
+    await expectLight(otherEvents, false, 0)
+    assert.deepEqual(await executeLight(onOff(true), brightnessAbsolute(50)), {
+      ids: [light.id], status: 'SUCCESS', states: { online: true, on: true, brightness: 50 },
+    })
+    await expectLight(events, true, 128)
+    await query(true, 50)
     assert.deepEqual(await executeLight(onOff(true), brightnessAbsolute(101)), {
       ids: [light.id], status: 'ERROR', errorCode: 'valueOutOfRange',
     })
-    assert.deepEqual(await lightFrames(), beforeInvalid)
-    assert.ok(first)
-    assert.ok(second)
-    const lightEvents = await openDeviceEvents(first)
-    const secondLightEvents = await openDeviceEvents(second)
-    try {
-      const bothSeeLight = async (expected: object) => {
-        for (const stream of [lightEvents, secondLightEvents]) {
-          let event = await stream.next()
-          while (!isDeepStrictEqual(event.light, expected)) event = await stream.next()
-        }
-      }
-      await bothSeeLight(lampState(false))
-      assert.equal((await setBrightness(0)).status, 204)
-      await bothSeeLight(lampState(false, 0))
-      await query(false, 0)
-      assert.deepEqual(await executeLight(onOff(true), brightnessAbsolute(0)), lightResult(true, 0))
-      await bothSeeLight(lampState(true, 0))
-      assert.deepEqual(await executeLight(onOff(false), brightnessAbsolute(50)), lightResult(false, 50))
-      await bothSeeLight(lampState(false, 128))
-      assert.equal((await setBrightness(255)).status, 204)
-      await bothSeeLight(lampState(false))
+    lampDevice.silentPower = true
+    const pendingLight = setLight(false)
+    await expectLight(events, true, 128, true)
+    assert.equal((await setBrightness(255)).status, 204)
+    await expectLight(events, true, 255, true)
+    lampDevice.report(0, 0, true)
+    await expectLight(events, false, 255, true)
+    assert.equal((await pendingLight).status, 504)
+    await expectLight(events, false)
+    lampDevice.socket.close()
+    await expectLight(events, null)
+    assert.equal((await setLight(true)).status, 503)
+    lampDevice = await emulate('firmware-light', lightTopics, lightValues)
+    await expectLight(events, false)
 
-      await lightFrames('silent')
-      const pendingLight = setLight(true)
-      await bothSeeLight(lampState(false, 255, true))
-      // The brightness command can finish independently while the power command is pending.
-      assert.equal((await setBrightness(128)).status, 204)
-      await bothSeeLight(lampState(false, 128, true))
-      await lightFrames('snapshot')
-      await bothSeeLight(lampState(true, 128, true))
-      assert.equal((await pendingLight).status, 504)
-      await bothSeeLight(lampState(true, 128))
-
-      await lightFrames('reject')
-      await lightFrames('close')
-      await bothSeeLight(lampState(null))
-      assert.equal((await setLight(false)).status, 503)
-      const beforeReconnect = (await lightFrames()).length
-      await lightFrames('accept')
-      await lightFrames('reporting')
-      await lightFrames('start')
-      await bothSeeLight(lampState(true, 128))
-      const reconnectedFrames = (await lightFrames()).slice(beforeReconnect)
-      for (const { input, output, query } of lightTopics) {
-        assert.ok(reconnectedFrames.some((frame) => isDeepStrictEqual(frame, { type: 'subscribe', topic: output })))
-        assert.ok(reconnectedFrames.some((frame) => isDeepStrictEqual(frame, { topic: input, payload: { type: query } })))
-      }
-      assert.deepEqual(await executeLight(onOff(false), brightnessAbsolute(100)), lightResult(false, 100))
-      await bothSeeLight(lampState(false))
-    } finally {
-      lightEvents.close()
-      secondLightEvents.close()
-    }
-
-    const events = await openDeviceEvents(second)
-    try {
-      assert.deepEqual(await events.next(), snapshot(false, 'dock', true))
-      assert.equal((await execute(true)).status, 200)
-      assert.deepEqual(await events.next(), snapshot(true, 'dock', true))
-      await vacuumResult('stream-vacuum', await executeVacuum('stream-vacuum', startCleaning))
-      assert.deepEqual(await events.next(), snapshot(true, 'start', true))
-      await fanFrames('close')
-      assert.deepEqual(await events.next(), snapshot(true, 'start', null))
-    } finally {
-      events.close()
-    }
-
-    const reconnecting = fanFrames('start')
-    const reconnectFanFrames = [...pendingFanFrames, ack(6), subscribe, getPower]
-    await waitForFanFrames(reconnectFanFrames)
-    const queuedFanCommand = executeFan(false)
-    await delay(50)
-    assert.deepEqual(await fanFrames(), reconnectFanFrames)
-    await fanFrames('query-published')
-    await reconnecting
-    await waitForFanFrames([...reconnectFanFrames, setPower(0)])
-    await fanFrames('manual-off')
-    assert.deepEqual(await queuedFanCommand, { ids: [fan.id], status: 'SUCCESS', states: { on: false, online: true } })
-    await waitForFanFrames([...reconnectFanFrames, setPower(0), ack(7)])
-
-    // State can change while no browser is listening. A new stream starts with the latest snapshot.
-    assert.equal((await execute(false)).status, 200)
-    const reconnected = await openDeviceEvents(second)
-    try {
-      assert.deepEqual(await reconnected.next(), snapshot(false, 'start', false))
-      await fanFrames('state-on')
-      assert.deepEqual(await reconnected.next(), snapshot(false, 'start', true))
-    } finally {
-      reconnected.close()
-    }
-
+    const fanValues = [0]
+    let fanFirmware = await emulate('firmware-fan', fanTopics, fanValues)
+    const expectFan = (connection: Socket, on: boolean | null) =>
+      expectState(connection, frame => (frame.fan as { on: boolean | null })?.on === on)
+    await expectFan(events, false)
     const powerPath = fanDevice.powerPath
-    const setWebFanPower = (on: boolean) => request(powerPath, 'PUT', second, { on })
-    const webEvents = await openDeviceEvents(second)
-    try {
-      assert.deepEqual(await webEvents.next(), snapshot(false, 'start', true))
-      const beforeWebControl = await fanFrames()
-      assert.equal((await request(powerPath, 'PUT', undefined, { on: false })).status, 401)
-      assert.equal((await request(powerPath, 'PUT', second, { on: false }, 'https://other.invalid')).status, 403)
-      assert.equal((await request(powerPath, 'PUT', second, { on: 'false' })).status, 400)
-      assert.deepEqual(await fanFrames(), beforeWebControl)
+    assert.equal((await request(powerPath, 'PUT', undefined, { on: true })).status, 401)
+    assert.equal((await request(powerPath, 'PUT', second, { on: true }, 'https://other.invalid')).status, 403)
+    assert.equal((await request(powerPath, 'PUT', second, { on: 'true' })).status, 400)
+    assert.equal((await request(powerPath, 'PUT', second, { on: true })).status, 204)
+    await expectFan(events, true)
+    await expectFan(otherEvents, true)
+    const googleFan = await fulfill('EXECUTE', { commands: [{ devices: [fan], execution: [onOff(false)] }] })
+    assert.deepEqual((await googleFan.json() as { payload: object }).payload, {
+      commands: [{ ids: [fan.id], status: 'SUCCESS', states: { on: false, online: true } }],
+    })
+    await expectFan(events, false)
+    fanFirmware.silentPower = true
+    assert.equal((await request(powerPath, 'PUT', second, { on: true })).status, 202)
+    fanFirmware.report(0, 1)
+    await expectFan(events, true)
+    fanFirmware.socket.close()
+    await expectFan(events, null)
+    assert.equal((await request(powerPath, 'PUT', second, { on: false })).status, 503)
+    fanFirmware = await emulate('firmware-fan', fanTopics, fanValues)
+    await expectFan(events, true)
 
-      await fanFrames('reporting')
-      for (const on of [false, true]) {
-        const response = await setWebFanPower(on)
-        assert.equal(response.status, 204, await response.text())
-        assert.deepEqual(await webEvents.next(), snapshot(false, 'start', on))
-        assert.deepEqual(await queryFan(), fanState(on))
-      }
+    await vacuumResult('stream-vacuum', await executeVacuum('stream-vacuum', startCleaning))
+    await nextVacuum('toggle')
+    await events.next(frame => frame.type === 'vacuum')
+    await otherEvents.next(frame => frame.type === 'vacuum')
+    assert.deepEqual(await (await status('/api/devices/vacuum', 200, second)).json(), { ...vacuum, lastButton: 'start' })
+    await vacuumResult('stream-dock', await executeVacuum('stream-dock', returnToDock))
+    await nextVacuum('dock')
+    await events.next(frame => frame.type === 'vacuum')
 
-      await fanFrames('silent')
-      assert.equal((await setWebFanPower(false)).status, 202)
-      assert.deepEqual(await queryFan(), fanState(true))
-      await fanFrames('manual-off')
-      assert.deepEqual(await webEvents.next(), snapshot(false, 'start', false))
-
-      await fanFrames('reject')
-      await fanFrames('close')
-      assert.deepEqual(await webEvents.next(), snapshot(false, 'start', null))
-      assert.equal((await setWebFanPower(true)).status, 503)
-    } finally {
-      webEvents.close()
-    }
+    const reconnect = await openDeviceEvents(second)
+    await expectFan(reconnect, true)
+    // Browsers cannot publish messages to the public device topics.
+    const readOnlyClose = once(reconnect.socket, 'close', { signal: AbortSignal.timeout(5_000) })
+    reconnect.send({ topic: vacuumTopic, payload: { action: 'toggle' } })
+    assert.equal((await readOnlyClose)[0].code, 1008)
+    assert.deepEqual(vacuumDevice.frames.filter(frame => frame.type === 'message'), [])
+    events.socket.close()
+    otherEvents.socket.close()
+    fanFirmware.socket.close()
 
     assert.equal((await fulfill('QUERY', { devices: [light, { id: 42 }] })).status, 400)
     await expectError(await execute('true'), 'functionNotSupported')
@@ -956,6 +697,26 @@ test('Worker protects assets and two administrators share announcements and expe
     assert.equal(otherExecute.status, 200)
     await lamp(false)
     await status('/api/sessions/current', 200, first)
+
+    const vacuumCommands = '/api/devices/vacuum/commands'
+    assert.equal((await request(vacuumCommands, 'POST', undefined, { button: 'start' })).status, 401)
+    assert.equal((await request(vacuumCommands, 'POST', second, { button: 'start' }, 'https://example.org')).status, 403)
+    assert.equal((await request(vacuumCommands, 'POST', second, { button: 'stop' })).status, 400)
+    assert.deepEqual(vacuumDevice.frames.filter(frame => frame.type === 'message'), [])
+
+    const vacuumEvents = await openDeviceEvents(second)
+    try {
+      await vacuumEvents.next(frame => frame.type === 'devices')
+      for (const [button, action] of [['start', 'toggle'], ['dock', 'dock']]) {
+        assert.equal((await request(vacuumCommands, 'POST', second, { button })).status, 202)
+        await nextVacuum(action!)
+        await vacuumEvents.next(frame => frame.type === 'vacuum')
+        assert.deepEqual(await (await status('/api/devices/vacuum', 200, second)).json(),
+          { ...vacuum, lastButton: button })
+      }
+    } finally {
+      vacuumEvents.socket.close()
+    }
 
   })
 
@@ -1183,7 +944,13 @@ test('Worker protects assets and two administrators share announcements and expe
   assert.equal((await request(expenses + '/' + ids.at(-1), 'DELETE', second)).status, 204)
   assert.deepEqual(await expensePage(pageMonth, '&offset=10'), { data: [], total: 10, price: 65 })
 
+  assert.ok(first)
+  const viewer = await openSocket(new URL('/api/devices/events', origin), { Cookie: first, Origin: origin })
+  t.after(() => viewer.socket.close())
+  await viewer.next(frame => frame.type === 'devices')
   assert.equal((await request('/api/sessions/current', 'DELETE', first)).status, 204)
+  await viewer.next(frame => frame.type === 'session-ended')
+  await status('/api/devices/events', 401, first)
   await status(collection, 401, first)
   await status(collection, 200, second)
 })

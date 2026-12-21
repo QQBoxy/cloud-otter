@@ -1,8 +1,5 @@
 import type { Context } from 'hono'
-import type { FanBroker } from './fan-broker.ts'
-import type { NightLightBroker } from './night-light-broker.ts'
 import type { ReminderSchedule } from './reminders.ts'
-import type { VacuumPublisher } from './vacuum-broker.ts'
 
 export type Session = { username: string; expires_at: number }
 
@@ -10,10 +7,8 @@ export type WorkerEnv = {
   Bindings: {
     ASSETS: Fetcher
     DB: D1Database
+    OTTER_BROKER: DurableObjectNamespace
     REMINDER_SCHEDULE: DurableObjectNamespace<ReminderSchedule>
-    VACUUM_PUBLISHER: DurableObjectNamespace<VacuumPublisher>
-    FAN_BROKER: DurableObjectNamespace<FanBroker>
-    NIGHT_LIGHT_BROKER: DurableObjectNamespace<NightLightBroker>
     LOGIN_IP_LIMIT: { limit(input: { key: string }): Promise<{ success: boolean }> }
     ADMIN_1_USERNAME: string
     ADMIN_1_PASSWORD_HASH: string
@@ -24,8 +19,6 @@ export type WorkerEnv = {
     GOOGLE_HOME_CLIENT_ID?: string
     GOOGLE_HOME_CLIENT_SECRET?: string
     GOOGLE_HOME_TEST_USERNAME?: string
-    BROKER_URL?: string
-    BROKER_TOKEN?: string
     VAPID_PUBLIC_KEY?: string
     VAPID_PRIVATE_KEY?: string
     VAPID_SUBJECT?: string

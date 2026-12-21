@@ -17,7 +17,3 @@ GOOGLE_HOME_CLIENT_ID=
 GOOGLE_HOME_CLIENT_SECRET=
 # 只在需要限制為單一測試帳號的環境填寫。
 GOOGLE_HOME_TEST_USERNAME=
-
-# 裝置共用 broker 設定。正式站將這兩個欄位設為 Worker Secrets。
-BROKER_URL=
-BROKER_TOKEN=

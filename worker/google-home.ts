@@ -4,12 +4,10 @@ import { Hono } from 'hono'
 import { fan } from '../shared/fan.ts'
 import { nightLight } from '../shared/night-light.ts'
 import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
-import { readNightLight } from './device-state.ts'
+import { commandDevice, readBroker } from './broker.ts'
 import { recordVacuumRequest } from './devices.ts'
-import { fanBroker } from './fan-broker.ts'
 import { googleBearerHash, googleConfig } from './google-oauth.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
-import { nightLightBroker } from './night-light-broker.ts'
 import { googleAccessTable, googleLinkTable } from './schema.ts'
 import { logVacuumPublish, publishVacuumRequest } from './vacuum-broker.ts'
 
@@ -50,14 +48,13 @@ async function executeNightLight(env: WorkerEnv['Bindings'], steps: Record<strin
     }
   }
 
-  const broker = nightLightBroker(env)
   const results = await Promise.all([
-    on === undefined ? undefined : broker.setPower(on).catch(() => 'offline'),
-    brightness === undefined ? undefined : broker.setBrightness(brightness).catch(() => 'offline'),
+    on === undefined ? undefined : commandDevice(env, 'power', Number(on)),
+    brightness === undefined ? undefined : commandDevice(env, 'brightness', brightness),
   ])
-  if (results.includes('offline')) return { status: 'OFFLINE' }
+  if (results.includes('unavailable')) return { status: 'OFFLINE' }
   if (results.includes('timeout')) return deviceError('transientError')
-  const state = await readNightLight(env)
+  const { light: state } = await readBroker(env)
   const reportedOn = state.on ?? on
   const reportedBrightness = state.brightness ?? brightness
   return {
@@ -104,9 +101,6 @@ googleHome.post('/fulfillment', async (c) => {
   const input: unknown = inputs[0]
   if (!object(input)) return badRequest()
   const respond = (payload: object) => c.json({ requestId, payload })
-  const publishDeviceState = () => c.executionCtx.waitUntil(
-    fanBroker(c.env).deviceStateChanged().catch(() => console.warn('Unable to notify device streams')),
-  )
 
   switch (input.intent) {
     case 'action.devices.SYNC':
@@ -135,16 +129,15 @@ googleHome.post('/fulfillment', async (c) => {
     case 'action.devices.QUERY': {
       if (!object(input.payload) || !targets(input.payload.devices)) return badRequest()
       const ids = new Set(input.payload.devices.map(({ id }) => id))
-      const [light, fanState] = await Promise.all([
-        ids.has(nightLight.id) ? readNightLight(c.env) : null,
-        ids.has(fan.id) ? fanBroker(c.env).read().catch(() => null) : null,
-      ])
+      const deviceState = ids.has(nightLight.id) || ids.has(fan.id) ? await readBroker(c.env) : null
+      const light = deviceState?.light
+      const fanState = deviceState?.fan
       const readings = new Map<string, object>([
         [nightLight.id, light?.online && light.on !== null && light.brightness !== null
           ? { status: 'SUCCESS', ...success(light.on), brightness: brightnessPercent(light.brightness) }
           : { status: 'OFFLINE' }],
         [vacuum.id, { status: 'SUCCESS', ...vacuumIdleState }],
-        [fan.id, fanState?.online && fanState.on !== null
+        [fan.id, fanState && fanState.on !== null
           ? { status: 'SUCCESS', ...success(fanState.on) } : { status: 'OFFLINE' }],
       ])
       return respond({
@@ -177,7 +170,6 @@ googleHome.post('/fulfillment', async (c) => {
           const action = button === 'dock' ? 'dock' : 'toggle'
           logVacuumPublish(requestId, action, 'google_execute', result)
           if (result === 'accepted') {
-            publishDeviceState()
             c.executionCtx.waitUntil(publishVacuumRequest(c.env, requestId, action))
           }
           commands.push(result === 'rejected' ? { ids, ...deviceError('hardError') } : { ids, status: 'SUCCESS', states: vacuumIdleState })
@@ -203,7 +195,7 @@ googleHome.post('/fulfillment', async (c) => {
           commands.push({ ids, ...deviceError('functionNotSupported') })
           continue
         }
-        const result = await fanBroker(c.env).setPower(on).catch(() => 'unavailable')
+        const result = await commandDevice(c.env, 'fan', Number(on))
         if (result === 'confirmed') commands.push({ ids, status: 'SUCCESS', states: success(on) })
         else commands.push({ ids, status: result === 'published' ? 'PENDING' : 'OFFLINE' })
       }
