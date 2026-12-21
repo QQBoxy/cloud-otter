@@ -3,12 +3,13 @@ import { drizzle } from 'drizzle-orm/d1'
 import { Hono, type Context } from 'hono'
 import { fan } from '../shared/fan.ts'
 import { isBrightness, nightLight } from '../shared/night-light.ts'
-import type { VacuumButton } from '../shared/vacuum.ts'
+import { isVacuumButton, vacuum, type VacuumButton } from '../shared/vacuum.ts'
 import { readDeviceState } from './device-state.ts'
 import { fanBroker } from './fan-broker.ts'
 import { jsonObject, type WorkerEnv } from './http.ts'
 import { nightLightBroker, type NightLightCommandResult } from './night-light-broker.ts'
 import { googleAccessTable, vacuumButtonTable } from './schema.ts'
+import { publishVacuumRequest } from './vacuum-broker.ts'
 
 export const devices = new Hono<WorkerEnv>()
 
@@ -45,6 +46,20 @@ devices.put(fan.powerPath, async (c) => {
   if (result === 'confirmed') return c.body(null, 204)
   if (result === 'published') return c.body(null, 202)
   return c.json({ error: '目前無法送出電風扇指令，請稍後再試。' }, 503)
+})
+
+devices.post(vacuum.commandsPath, async (c) => {
+  const { button } = await jsonObject(c)
+  if (!isVacuumButton(button)) return c.json({ error: '請指定啟停或回充。' }, 400)
+
+  const requestId = 'web:' + crypto.randomUUID()
+  await drizzle(c.env.DB).insert(vacuumButtonTable).values({ requestId, button })
+  c.executionCtx.waitUntil(
+    fanBroker(c.env).deviceStateChanged().catch(() => console.warn('Unable to notify device streams')),
+  )
+  const result = await publishVacuumRequest(c.env, requestId, button === 'start' ? 'toggle' : 'dock')
+  if (result === 'published') return c.body(null, 202)
+  return c.json({ error: '無法確認掃地機指令是否送出。' }, 503)
 })
 
 async function nightLightResponse(c: Context<WorkerEnv>, command: Promise<NightLightCommandResult>) {

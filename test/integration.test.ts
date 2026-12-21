@@ -957,6 +957,28 @@ test('Worker protects assets and two administrators share announcements and expe
     await lamp(false)
     await status('/api/sessions/current', 200, first)
 
+    const vacuumCommands = '/api/devices/vacuum/commands'
+    const beforeWebCommands = await brokerSnapshot()
+    assert.equal((await request(vacuumCommands, 'POST', undefined, { button: 'start' })).status, 401)
+    assert.equal((await request(vacuumCommands, 'POST', second, { button: 'start' }, 'https://example.org')).status, 403)
+    assert.equal((await request(vacuumCommands, 'POST', second, { button: 'stop' })).status, 400)
+    assert.deepEqual((await brokerSnapshot()).frames, beforeWebCommands.frames)
+
+    const vacuumEvents = await openDeviceEvents(second)
+    try {
+      await vacuumEvents.next()
+      assert.equal((await request(vacuumCommands, 'POST', second, { button: 'dock' })).status, 202)
+      const deviceUpdate = await vacuumEvents.next()
+      assert.deepEqual(deviceUpdate.vacuum, { ...vacuum, lastButton: 'dock' })
+      assert.equal((await request(vacuumCommands, 'POST', second, { button: 'start' })).status, 202)
+      assert.deepEqual((await vacuumEvents.next()).vacuum, { ...vacuum, lastButton: 'start' })
+      assert.deepEqual((await brokerSnapshot()).frames, [...beforeWebCommands.frames, frame('dock'), frame('toggle')])
+      await brokerSnapshot('reject')
+      assert.equal((await request(vacuumCommands, 'POST', second, { button: 'dock' })).status, 503)
+      assert.deepEqual((await brokerSnapshot()).frames, [...beforeWebCommands.frames, frame('dock'), frame('toggle')])
+    } finally {
+      vacuumEvents.close()
+    }
   })
 
   await t.test('family members share reminder rules and push only to the selected recipients', async () => {

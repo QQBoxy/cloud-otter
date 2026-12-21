@@ -19,6 +19,9 @@ const fanAvailable = ref<boolean>()
 const fanTarget = ref<boolean>()
 const fanFeedback = ref('')
 const lastButton = ref<VacuumButton | null>()
+const vacuumPending = ref(false)
+const vacuumFeedback = ref('')
+let vacuumLastSent: VacuumButton | undefined
 const error = ref('')
 const lightPowerDisabled = computed(() => !light.value?.online || light.value.on === null ||
   light.value.powerPending || lightPowerSending.value || !!error.value)
@@ -52,10 +55,12 @@ const fanNotice = computed(() => {
   return unavailable ? [fanFeedback.value, '暫時無法控制'].filter(Boolean).join(' · ') : fanFeedback.value
 })
 const vacuumRequest = computed(() => {
+  if (vacuumPending.value) return '送出中…'
+  if (vacuumFeedback.value) return vacuumFeedback.value
   switch (lastButton.value) {
     case 'start': return '已請求啟停'
     case 'dock': return '已請求回充'
-    default: return ''
+    default: return '尚無狀態回報'
   }
 })
 let events: EventSource | undefined
@@ -93,6 +98,20 @@ async function commitBrightness(event: Event) {
   } finally {
     brightnessDraft.value = undefined
     lightBrightnessSending.value = false
+  }
+}
+
+async function sendVacuumCommand(button: VacuumButton) {
+  if (vacuumPending.value) return
+  vacuumPending.value = true
+  vacuumLastSent = button
+  try {
+    await request(vacuum.commandsPath, 'POST', { button })
+    vacuumFeedback.value = button === 'start' ? '已送出啟停指令' : '已送出回充指令'
+  } catch (cause) {
+    vacuumFeedback.value = cause instanceof ApiError && cause.status !== 503 ? '無法送出指令' : '未確認是否送出'
+  } finally {
+    vacuumPending.value = false
   }
 }
 
@@ -156,6 +175,7 @@ function start() {
         fanOn.value = state.fan.on
         if (fanReportTimer !== undefined && fanTarget.value === state.fan.on) finishFanCommand()
       }
+      if (lastButton.value !== button && vacuumLastSent !== button) vacuumFeedback.value = ''
       lastButton.value = button
       error.value = ''
     } catch {
@@ -219,13 +239,33 @@ onUnmounted(() => {
           aria-describedby="light-brightness-status" @input="previewBrightness" @change="commitBrightness">
         <span id="light-brightness-status" class="device-feedback" role="status">{{ lightBrightnessStatus }}</span>
       </section>
-      <section class="panel device" aria-labelledby="vacuum-heading">
-        <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
-        <div>
-          <h2 id="vacuum-heading">{{ vacuum.name }}</h2>
-          <p role="status">停止</p>
-          <p class="vacuum-request">{{ vacuumRequest }}</p>
-        </div>
+      <section class="panel vacuum-card" aria-label="掃地機">
+        <button
+          type="button"
+          class="vacuum-start"
+          aria-label="掃地機啟停"
+          aria-describedby="vacuum-feedback"
+          :aria-disabled="vacuumPending"
+          @click="sendVacuumCommand('start')"
+        >
+          <span class="device-icon" aria-hidden="true"><span class="vacuum"></span></span>
+          <span class="device-details">
+            <span class="device-name">{{ vacuum.name }}</span>
+            <span id="vacuum-feedback" class="device-feedback">{{ vacuumRequest }}</span>
+          </span>
+          <svg class="device-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" aria-hidden="true">
+            <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="vacuum-dock"
+          aria-label="掃地機回充"
+          aria-describedby="vacuum-feedback"
+          :aria-disabled="vacuumPending"
+          @click="sendVacuumCommand('dock')"
+        >回充</button>
       </section>
       <button
         type="button"
@@ -250,6 +290,7 @@ onUnmounted(() => {
         </svg>
       </button>
     </div>
+    <span class="fan-announcement" role="status">{{ vacuumRequest }}</span>
     <span class="fan-announcement" role="status">{{ fanNotice || fanStatus }}</span>
     <p v-if="error" role="status">{{ error }}</p>
   </main>
@@ -265,10 +306,6 @@ onUnmounted(() => {
 @media (min-width: 64rem) {
   .device-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .device > div {
-    align-self: flex-start;
   }
 }
 
@@ -323,42 +360,55 @@ onUnmounted(() => {
   accent-color: var(--el-color-primary);
 }
 
-.device-details {
+.vacuum-card {
   display: grid;
-  line-height: 1.5;
+  grid-template-columns: minmax(0, 3fr) minmax(4rem, 1fr);
+  padding: 0;
 }
 
-.device-name {
-  font-size: 1.5rem;
-  font-weight: 700;
+.vacuum-card button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
-.device-feedback {
-  font-size: 0.875rem;
+.vacuum-card button[aria-disabled="true"] {
+  cursor: wait;
 }
 
-.device-power {
-  inline-size: 100%;
+.vacuum-card button:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -3px;
 }
 
-.device {
-  display: flex;
+@media (hover: hover) {
+  .vacuum-card button[aria-disabled="false"]:hover {
+    background: var(--navigation-active-background);
+  }
+}
+
+.vacuum-card button[aria-disabled="false"]:active {
+  background: var(--navigation-active-background);
+}
+
+.vacuum-start {
+  display: grid;
+  grid-template-columns: 2.25rem minmax(0, 1fr) 1.5rem;
   align-items: center;
   gap: 1.25rem;
+  text-align: start;
+  padding: var(--panel-padding);
+  border-start-start-radius: inherit;
+  border-end-start-radius: inherit;
 }
 
-.device h2,
-.device p {
-  margin: 0;
-}
-
-.device p {
-  line-height: 1.5;
-  margin-top: 0.35rem;
-}
-
-.vacuum-request {
-  min-block-size: 1lh;
+.vacuum-card .vacuum-dock {
+  border-inline-start: 1px solid var(--panel-border);
+  border-start-end-radius: inherit;
+  border-end-end-radius: inherit;
+  font-weight: 600;
 }
 
 .fan-card {
@@ -393,6 +443,24 @@ onUnmounted(() => {
 
 .fan-card:not([aria-pressed]) .fan-icon {
   opacity: 0.55;
+}
+
+.device-details {
+  display: grid;
+  line-height: 1.5;
+}
+
+.device-name {
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.device-feedback {
+  font-size: 0.875rem;
+}
+
+.device-power {
+  inline-size: 100%;
 }
 
 .fan-details {

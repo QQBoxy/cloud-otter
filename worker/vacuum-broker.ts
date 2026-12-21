@@ -3,6 +3,7 @@ import { brokerUrl, openBrokerSocket } from './broker.ts'
 import type { WorkerEnv } from './http.ts'
 
 type VacuumAction = 'toggle' | 'dock'
+type VacuumPublishResult = 'published' | 'unconfirmed'
 type Bindings = WorkerEnv['Bindings']
 
 const clientId = 'cloud-otter'
@@ -16,50 +17,45 @@ export function logVacuumPublish(requestId: string, action: VacuumAction, result
 
 export async function publishVacuumRequest(env: Bindings, requestId: string, action: VacuumAction) {
   try {
-    await env.VACUUM_PUBLISHER.getByName(clientId).publish(requestId, action, Date.now() + queueTimeoutMs)
+    return await env.VACUUM_PUBLISHER.getByName(clientId).publish(requestId, action, Date.now() + queueTimeoutMs)
   } catch {
     logVacuumPublish(requestId, action, 'unconfirmed', 'publisher_unavailable')
+    return 'unconfirmed'
   }
 }
 
 export class VacuumPublisher extends DurableObject<Bindings> {
-  private pending = Promise.resolve()
+  private pending: Promise<unknown> = Promise.resolve()
 
-  publish(requestId: string, action: VacuumAction, deadline: number): Promise<void> {
+  publish(requestId: string, action: VacuumAction, deadline: number): Promise<VacuumPublishResult> {
     // The broker replaces its current connection when the same Client ID connects.
-    this.pending = this.pending.then(() => this.send(requestId, action, deadline)).catch(() => {
+    const published = this.pending.then(() => this.send(requestId, action, deadline)).catch((): VacuumPublishResult => {
       logVacuumPublish(requestId, action, 'unconfirmed', 'publisher_unavailable')
+      return 'unconfirmed'
     })
-    return this.pending
+    this.pending = published
+    return published
   }
 
-  private async send(requestId: string, action: VacuumAction, deadline: number) {
+  private async send(requestId: string, action: VacuumAction, deadline: number): Promise<VacuumPublishResult> {
     const token = this.env.BROKER_TOKEN
     const log = (result: string, reason?: string) => logVacuumPublish(requestId, action, result, reason)
-    if (!token) {
-      log('unconfirmed', 'missing_token')
-      return
+    const unconfirmed = (reason: string): VacuumPublishResult => {
+      log('unconfirmed', reason)
+      return 'unconfirmed'
     }
+    if (!token) return unconfirmed('missing_token')
     const url = brokerUrl(this.env.BROKER_URL)
-    if (!url) {
-      log('unconfirmed', 'invalid_broker_url')
-      return
-    }
+    if (!url) return unconfirmed('invalid_broker_url')
     const remaining = deadline - Date.now()
-    if (remaining <= 0) {
-      log('unconfirmed', 'queue_timeout')
-      return
-    }
+    if (remaining <= 0) return unconfirmed('queue_timeout')
     const controller = new AbortController()
     const { signal } = controller
     const timeout = setTimeout(() => controller.abort(), Math.min(remaining, publishTimeoutMs))
     let socket: WebSocket | null = null
     try {
       socket = await openBrokerSocket(url, token, clientId, signal)
-      if (!socket) {
-        log('unconfirmed', 'handshake_rejected')
-        return
-      }
+      if (!socket) return unconfirmed('handshake_rejected')
       const connection = socket
       const failure = await new Promise<string | null>((resolve) => {
         let sent = false
@@ -91,10 +87,11 @@ export class VacuumPublisher extends DurableObject<Bindings> {
         if (signal.aborted) resolve('timeout')
         connection.accept()
       })
-      if (failure) log('unconfirmed', failure)
-      else log('published')
+      if (failure) return unconfirmed(failure)
+      log('published')
+      return 'published'
     } catch {
-      log('unconfirmed', signal.aborted ? 'timeout' : 'connect_failed')
+      return unconfirmed(signal.aborted ? 'timeout' : 'connect_failed')
     } finally {
       clearTimeout(timeout)
       if (socket?.readyState === WebSocket.OPEN) socket.close(1000)
