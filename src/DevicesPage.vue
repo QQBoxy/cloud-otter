@@ -14,6 +14,7 @@ const lightBrightnessSending = ref(false)
 const lightPowerFeedback = ref('')
 const lightBrightnessFeedback = ref('')
 const brightnessDraft = ref<number>()
+let brightnessPointer: number | undefined
 const fanOn = ref<boolean>()
 const fanAvailable = ref<boolean>()
 const fanTarget = ref<boolean>()
@@ -27,6 +28,10 @@ const lightPowerDisabled = computed(() => !light.value?.online || light.value.on
   light.value.powerPending || lightPowerSending.value || !!error.value)
 const lightBrightnessDisabled = computed(() => !light.value?.online || light.value.brightness === null ||
   light.value.brightnessPending || lightBrightnessSending.value || !!error.value)
+const displayedBrightness = computed(() => brightnessDraft.value ?? light.value?.brightness ?? undefined)
+const brightnessPercent = computed(() => displayedBrightness.value === undefined
+  ? undefined
+  : Math.round(displayedBrightness.value * 100 / nightLight.maxBrightness))
 const lightStatus = computed(() => {
   if (light.value?.powerPending) return '等待小夜燈確認開關…'
   if (lightPowerSending.value) return '正在送出開關指令…'
@@ -83,16 +88,72 @@ async function toggleLightPower() {
   }
 }
 
-function previewBrightness(event: Event) {
-  brightnessDraft.value = (event.target as HTMLInputElement).valueAsNumber
+function brightnessAtPointer(event: PointerEvent) {
+  const { left, width } = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const position = Math.min(1, Math.max(0, (event.clientX - left) / width))
+  return Math.round(position * nightLight.maxBrightness)
 }
 
-async function commitBrightness(event: Event) {
-  const brightness = (event.target as HTMLInputElement).valueAsNumber
+function startBrightnessDrag(event: PointerEvent) {
+  if (lightBrightnessDisabled.value || brightnessPointer !== undefined || event.button !== 0) return
+  const control = event.currentTarget as HTMLElement
+  control.setPointerCapture(event.pointerId)
+  brightnessPointer = event.pointerId
+  brightnessDraft.value = brightnessAtPointer(event)
+}
+
+function previewBrightness(event: PointerEvent) {
+  if (event.pointerId === brightnessPointer && !lightBrightnessDisabled.value) {
+    brightnessDraft.value = brightnessAtPointer(event)
+  }
+}
+
+function finishBrightnessDrag(event: PointerEvent) {
+  if (event.pointerId !== brightnessPointer) return
+  brightnessPointer = undefined
+  void commitBrightness(brightnessAtPointer(event))
+}
+
+function cancelBrightnessDrag(event: PointerEvent) {
+  if (event.pointerId !== brightnessPointer) return
+  brightnessPointer = undefined
+  brightnessDraft.value = undefined
+}
+
+function adjustBrightnessWithKey(event: KeyboardEvent) {
+  const current = displayedBrightness.value
+  if (brightnessPointer !== undefined || current === undefined) return
+  const step = Math.round(nightLight.maxBrightness / 100)
+  let brightness: number
+  switch (event.key) {
+    case 'ArrowRight':
+    case 'ArrowUp':
+      brightness = current + step
+      break
+    case 'ArrowLeft':
+    case 'ArrowDown':
+      brightness = current - step
+      break
+    case 'Home':
+      brightness = 0
+      break
+    case 'End':
+      brightness = nightLight.maxBrightness
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  if (lightBrightnessDisabled.value) return
+  void commitBrightness(Math.min(nightLight.maxBrightness, Math.max(0, brightness)))
+}
+
+async function commitBrightness(brightness: number) {
   if (lightBrightnessDisabled.value || !isBrightness(brightness) || brightness === light.value?.brightness) {
     brightnessDraft.value = undefined
     return
   }
+  brightnessDraft.value = brightness
   lightBrightnessSending.value = true
   lightBrightnessFeedback.value = ''
   try {
@@ -262,34 +323,40 @@ onUnmounted(() => {
   <main class="page">
     <h1>裝置</h1>
     <div class="device-list">
-      <section class="panel light-card" aria-labelledby="night-light-heading">
-        <div class="light-header">
+      <section class="panel device-split-card light-card" aria-labelledby="night-light-heading">
+        <div class="device-content light-brightness" :class="{ lit: light?.on }"
+          :style="{ '--brightness': `${(displayedBrightness ?? 0) / nightLight.maxBrightness * 100}%` }">
           <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: light?.on }"></span></span>
           <div class="device-details">
             <h2 id="night-light-heading" class="device-name">{{ nightLight.name }}</h2>
-            <span id="light-power-status" class="device-feedback" role="status">{{ lightStatus }}</span>
+            <span class="device-feedback">
+              <span v-if="brightnessPercent !== undefined">亮度 {{ brightnessPercent }}% · </span>
+              <span id="light-power-status" role="status">{{ lightStatus }}</span>
+            </span>
+            <span v-if="lightBrightnessStatus" class="device-feedback">{{ lightBrightnessStatus }}</span>
           </div>
-          <button type="button" class="light-power" aria-label="小夜燈開關" aria-describedby="light-power-status"
-            :aria-pressed="light?.on ?? undefined" :disabled="lightPowerDisabled" @click="toggleLightPower">
-            <svg class="device-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-              stroke-linecap="round" aria-hidden="true">
-              <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
-            </svg>
-          </button>
+          <div class="light-brightness-control" role="slider" aria-label="小夜燈亮度"
+            aria-describedby="light-brightness-status" :tabindex="lightBrightnessDisabled ? -1 : 0"
+            :aria-disabled="lightBrightnessDisabled" :aria-valuemin="0" :aria-valuemax="nightLight.maxBrightness"
+            :aria-valuenow="displayedBrightness ?? 0"
+            :aria-valuetext="brightnessPercent === undefined ? '亮度未知' : `${brightnessPercent}%`"
+            @pointerdown="startBrightnessDrag" @pointermove="previewBrightness" @pointerup="finishBrightnessDrag"
+            @pointercancel="cancelBrightnessDrag" @lostpointercapture="cancelBrightnessDrag" @keydown="adjustBrightnessWithKey">
+          </div>
         </div>
-        <label class="light-brightness" for="light-brightness">
-          <span>亮度</span>
-          <span>{{ brightnessDraft ?? light?.brightness ?? '—' }}</span>
-        </label>
-        <input id="light-brightness" type="range" min="0" :max="nightLight.maxBrightness"
-          :value="brightnessDraft ?? light?.brightness ?? 0" :disabled="lightBrightnessDisabled"
-          aria-describedby="light-brightness-status" @input="previewBrightness" @change="commitBrightness">
-        <span id="light-brightness-status" class="device-feedback" role="status">{{ lightBrightnessStatus }}</span>
+        <button type="button" class="light-power device-split-end" aria-label="小夜燈開關"
+          aria-describedby="light-power-status" :aria-pressed="light?.on ?? undefined"
+          :disabled="lightPowerDisabled" @click="toggleLightPower">
+          <svg class="device-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" aria-hidden="true">
+            <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
+          </svg>
+        </button>
       </section>
-      <section class="panel vacuum-card" aria-label="掃地機">
+      <section class="panel device-split-card vacuum-card" aria-label="掃地機">
         <button
           type="button"
-          class="vacuum-start"
+          class="device-content vacuum-start"
           aria-label="掃地機啟停"
           aria-describedby="vacuum-feedback"
           :aria-disabled="vacuumPending"
@@ -307,7 +374,7 @@ onUnmounted(() => {
         </button>
         <button
           type="button"
-          class="vacuum-dock"
+          class="vacuum-dock device-split-end"
           aria-label="掃地機回充"
           aria-describedby="vacuum-feedback"
           :aria-disabled="vacuumPending"
@@ -316,29 +383,32 @@ onUnmounted(() => {
       </section>
       <button
         type="button"
-        class="panel fan-card"
+        class="panel device-split-card fan-card"
         aria-labelledby="fan-name"
         aria-describedby="fan-status fan-notice"
         :aria-pressed="fanOn"
         :aria-disabled="fanControlDisabled"
         @click="toggleFanPower"
       >
-        <span class="fan-icon" aria-hidden="true">
-          <img :src="fanOn === false ? fanOffIcon : fanOnIcon" alt="" width="32" height="32">
+        <span class="device-content">
+          <span class="device-icon fan-icon" aria-hidden="true">
+            <img :src="fanOn === false ? fanOffIcon : fanOnIcon" alt="" width="32" height="32">
+          </span>
+          <span class="device-details">
+            <span id="fan-name" class="device-name">{{ fan.name }}</span>
+            <span id="fan-status" class="device-feedback">{{ fanStatus }}</span>
+            <span id="fan-notice" class="device-feedback">{{ fanNotice }}</span>
+          </span>
         </span>
-        <span class="fan-details">
-          <span id="fan-name">{{ fan.name }}</span>
-          <span id="fan-status">{{ fanStatus }}</span>
-          <span id="fan-notice" class="fan-notice">{{ fanNotice }}</span>
-        </span>
-        <svg class="fan-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+        <svg class="device-power fan-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
           stroke-linecap="round" aria-hidden="true">
           <path d="M12 3v8M7 6.75a8 8 0 1 0 10 0" />
         </svg>
       </button>
     </div>
-    <span class="fan-announcement" role="status">{{ vacuumRequest }}</span>
-    <span class="fan-announcement" role="status">{{ fanNotice || fanStatus }}</span>
+    <span id="light-brightness-status" class="device-announcement" role="status">{{ lightBrightnessStatus }}</span>
+    <span class="device-announcement" role="status">{{ vacuumRequest }}</span>
+    <span class="device-announcement" role="status">{{ fanNotice || fanStatus }}</span>
     <p v-if="error" role="status">{{ error }}</p>
   </main>
 </template>
@@ -347,6 +417,7 @@ onUnmounted(() => {
 .device-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: 1fr;
   gap: 1rem;
 }
 
@@ -356,64 +427,61 @@ onUnmounted(() => {
   }
 }
 
-.light-card {
+.device-content {
   display: grid;
-  align-content: start;
-  gap: 0.5rem;
-}
-
-.light-header {
-  display: grid;
-  grid-template-columns: 2.25rem minmax(0, 1fr) auto;
+  grid-template-columns: 2.25rem minmax(0, 1fr);
   align-items: center;
   gap: 1.25rem;
+  padding: var(--panel-padding);
 }
 
-.light-header h2 {
-  margin: 0;
+.light-brightness {
+  position: relative;
+  border-start-start-radius: inherit;
+  border-end-start-radius: inherit;
+  --brightness-fill: var(--el-color-primary-light-9);
+  background-image: linear-gradient(to right, var(--brightness-fill) var(--brightness), transparent var(--brightness));
+}
+
+.light-brightness.lit {
+  --brightness-fill: var(--el-color-primary-light-8);
+}
+
+.light-brightness-control {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+
+.light-brightness-control[aria-disabled="false"] {
+  cursor: ew-resize;
+  touch-action: pan-y pinch-zoom;
 }
 
 .light-power {
   display: grid;
   place-items: center;
-  inline-size: 2.75rem;
-  block-size: 2.75rem;
-  padding: 0.625rem;
-  border: 1px solid var(--panel-border);
-  border-radius: 0.5rem;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
 }
 
-.light-power[aria-pressed="true"] {
+.device-split-card .light-power[aria-pressed="true"] {
+  color: var(--el-color-primary);
   background: var(--navigation-active-background);
 }
 
-.light-power:disabled {
-  opacity: 0.55;
-  cursor: default;
+.device-split-card .light-power[aria-pressed="false"],
+.device-split-card .light-power:disabled,
+.fan-card[aria-pressed="false"] .fan-power,
+.fan-card[aria-disabled="true"] .fan-power {
+  color: #68717d;
 }
 
-.light-brightness {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 0.5rem;
-}
-
-.light-card input {
-  inline-size: 100%;
-  margin: 0;
-  accent-color: var(--el-color-primary);
-}
-
-.vacuum-card {
+.device-split-card {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(4rem, 1fr);
   padding: 0;
 }
 
-.vacuum-card button {
+.device-split-card button {
   border: 0;
   background: transparent;
   color: inherit;
@@ -421,48 +489,50 @@ onUnmounted(() => {
   cursor: pointer;
 }
 
-.vacuum-card button[aria-disabled="true"] {
+.device-split-card button[aria-disabled="true"] {
   cursor: wait;
 }
 
-.vacuum-card button:focus-visible {
+.device-split-card button:disabled {
+  cursor: default;
+}
+
+.device-split-card button:focus-visible,
+.fan-card:focus-visible,
+.light-brightness-control:focus-visible {
   outline: 2px solid var(--el-color-primary);
   outline-offset: -3px;
 }
 
 @media (hover: hover) {
-  .vacuum-card button[aria-disabled="false"]:hover {
+  .device-split-card button:not(:disabled, [aria-disabled="true"]):hover {
     background: var(--navigation-active-background);
   }
 }
 
-.vacuum-card button[aria-disabled="false"]:active {
+.device-split-card button:not(:disabled, [aria-disabled="true"]):active {
   background: var(--navigation-active-background);
 }
 
 .vacuum-start {
-  display: grid;
   grid-template-columns: 2.25rem minmax(0, 1fr) 1.5rem;
-  align-items: center;
-  gap: 1.25rem;
   text-align: start;
-  padding: var(--panel-padding);
   border-start-start-radius: inherit;
   border-end-start-radius: inherit;
 }
 
-.vacuum-card .vacuum-dock {
+.device-split-card .device-split-end {
   border-inline-start: 1px solid var(--panel-border);
   border-start-end-radius: inherit;
   border-end-end-radius: inherit;
+}
+
+.device-split-card .vacuum-dock {
   font-weight: 600;
 }
 
 .fan-card {
-  display: grid;
-  grid-template-columns: 2.25rem minmax(0, 1fr) 1.5rem;
   align-items: center;
-  gap: 1.25rem;
   inline-size: 100%;
   font: inherit;
   color: inherit;
@@ -474,18 +544,12 @@ onUnmounted(() => {
   background: var(--navigation-active-background);
 }
 
+.fan-card[aria-pressed="true"][aria-disabled="false"] .fan-power {
+  color: var(--el-color-primary);
+}
+
 .fan-card[aria-disabled="true"] {
   cursor: default;
-}
-
-.fan-card:focus-visible {
-  outline: 2px solid var(--el-color-primary);
-  outline-offset: 3px;
-}
-
-.fan-icon {
-  display: grid;
-  place-items: center;
 }
 
 .fan-card:not([aria-pressed]) .fan-icon {
@@ -498,6 +562,7 @@ onUnmounted(() => {
 }
 
 .device-name {
+  margin: 0;
   font-size: 1.5rem;
   font-weight: 700;
 }
@@ -507,29 +572,14 @@ onUnmounted(() => {
 }
 
 .device-power {
-  inline-size: 100%;
-}
-
-.fan-details {
-  display: grid;
-  line-height: 1.5;
-}
-
-#fan-name {
-  font-size: 1.5rem;
-  font-weight: 700;
-}
-
-.fan-notice {
-  min-block-size: 1lh;
-  font-size: 0.875rem;
+  inline-size: 1.5rem;
 }
 
 .fan-power {
-  inline-size: 100%;
+  justify-self: center;
 }
 
-.fan-announcement {
+.device-announcement {
   position: absolute;
   inline-size: 1px;
   block-size: 1px;
