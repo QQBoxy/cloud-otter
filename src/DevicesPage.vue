@@ -339,7 +339,7 @@ onUnmounted(() => {
     <h1>裝置</h1>
     <div class="device-list">
       <section class="panel device-split-card light-card" aria-labelledby="night-light-heading">
-        <div class="device-content light-brightness" :class="{ lit: light?.on }"
+        <div class="device-content light-brightness"
           :style="{ '--brightness': `${(displayedBrightness ?? 0) / nightLight.maxBrightness * 100}%` }">
           <span class="device-icon" aria-hidden="true"><span class="bulb" :class="{ lit: light?.on }"></span></span>
           <div class="device-details">
@@ -444,12 +444,9 @@ onUnmounted(() => {
   position: relative;
   border-start-start-radius: inherit;
   border-end-start-radius: inherit;
-  --brightness-fill: var(--el-color-primary-light-9);
-  background-image: linear-gradient(to right, var(--brightness-fill) var(--brightness), transparent var(--brightness));
-}
-
-.light-brightness.lit {
-  --brightness-fill: var(--el-color-primary-light-8);
+  background-image: linear-gradient(
+    to right, var(--navigation-active-background) var(--brightness), transparent var(--brightness)
+  );
 }
 
 .light-brightness-control {
