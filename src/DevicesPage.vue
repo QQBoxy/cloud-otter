@@ -45,7 +45,7 @@ const lightStatus = computed(() => {
     return lightBrightnessIssue.value
   }
   if (light.value.on === null) return '等待小夜燈回報…'
-  const power = light.value.on ? '已開燈' : '已關燈'
+  const power = light.value.on ? '開啟' : '關閉'
   return brightnessPercent.value === undefined ? power : `亮度 ${brightnessPercent.value}% · ${power}`
 })
 const fanStatus = computed(() => {
