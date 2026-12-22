@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { fan } from '../shared/fan.ts'
 import { isBrightness, nightLight, type NightLightState } from '../shared/night-light.ts'
 import { vacuum, type VacuumButton } from '../shared/vacuum.ts'
@@ -8,13 +8,16 @@ import fanOnIcon from './assets/mdi/fan.svg'
 import { ApiError, request } from './request'
 
 const fanReportGraceMs = 2_000
+const brightnessDebounceMs = 180
 const light = ref<NightLightState>()
 const lightPowerSending = ref(false)
-const lightBrightnessSending = ref(false)
 const lightPowerIssue = ref('')
 const lightBrightnessIssue = ref('')
 const brightnessDraft = ref<number>()
+const queuedBrightness = ref<number>()
+const sendingBrightness = ref<number>()
 let brightnessPointer: number | undefined
+let brightnessTimer: ReturnType<typeof setTimeout> | undefined
 const fanOn = ref<boolean>()
 const fanAvailable = ref<boolean>()
 const fanTarget = ref<boolean>()
@@ -27,8 +30,9 @@ const deviceStateUnavailable = computed(() => connectionUnavailable.value || ses
 const lightPowerDisabled = computed(() => !light.value?.online || light.value.on === null ||
   light.value.powerPending || lightPowerSending.value || deviceStateUnavailable.value)
 const lightBrightnessDisabled = computed(() => !light.value?.online || light.value.brightness === null ||
-  light.value.brightnessPending || lightBrightnessSending.value || deviceStateUnavailable.value)
-const displayedBrightness = computed(() => brightnessDraft.value ?? light.value?.brightness ?? undefined)
+  deviceStateUnavailable.value)
+const displayedBrightness = computed(() =>
+  brightnessDraft.value ?? queuedBrightness.value ?? sendingBrightness.value ?? light.value?.brightness ?? undefined)
 const brightnessPercent = computed(() => displayedBrightness.value === undefined
   ? undefined
   : Math.round(displayedBrightness.value * 100 / nightLight.maxBrightness))
@@ -37,7 +41,9 @@ const lightStatus = computed(() => {
   if (!light.value) return '讀取中…'
   if (!light.value.online) return '小夜燈離線'
   if (lightPowerIssue.value) return lightPowerIssue.value
-  if (lightBrightnessIssue.value) return lightBrightnessIssue.value
+  if (lightBrightnessIssue.value && brightnessDraft.value === undefined && queuedBrightness.value === undefined) {
+    return lightBrightnessIssue.value
+  }
   if (light.value.on === null) return '等待小夜燈回報…'
   const power = light.value.on ? '已開燈' : '已關燈'
   return brightnessPercent.value === undefined ? power : `亮度 ${brightnessPercent.value}% · ${power}`
@@ -98,13 +104,14 @@ function previewBrightness(event: PointerEvent) {
 function finishBrightnessDrag(event: PointerEvent) {
   if (event.pointerId !== brightnessPointer) return
   brightnessPointer = undefined
-  void commitBrightness(brightnessAtPointer(event))
+  queueBrightness(brightnessAtPointer(event))
 }
 
 function cancelBrightnessDrag(event: PointerEvent) {
   if (event.pointerId !== brightnessPointer) return
   brightnessPointer = undefined
   brightnessDraft.value = undefined
+  void sendQueuedBrightness()
 }
 
 function adjustBrightnessWithKey(event: KeyboardEvent) {
@@ -132,27 +139,61 @@ function adjustBrightnessWithKey(event: KeyboardEvent) {
   }
   event.preventDefault()
   if (lightBrightnessDisabled.value) return
-  void commitBrightness(Math.min(nightLight.maxBrightness, Math.max(0, brightness)))
+  queueBrightness(Math.min(nightLight.maxBrightness, Math.max(0, brightness)))
 }
 
-async function commitBrightness(brightness: number) {
-  if (lightBrightnessDisabled.value || !isBrightness(brightness) || brightness === light.value?.brightness) {
-    brightnessDraft.value = undefined
-    return
-  }
-  brightnessDraft.value = brightness
+function queueBrightness(brightness: number) {
+  brightnessDraft.value = undefined
+  if (lightBrightnessDisabled.value || !isBrightness(brightness)) return
+  queuedBrightness.value = brightness
+  clearTimeout(brightnessTimer)
+  brightnessTimer = setTimeout(() => {
+    brightnessTimer = undefined
+    void sendQueuedBrightness()
+  }, brightnessDebounceMs)
+}
+
+function clearQueuedBrightness() {
+  clearTimeout(brightnessTimer)
+  brightnessTimer = undefined
+  brightnessPointer = undefined
+  brightnessDraft.value = undefined
+  queuedBrightness.value = undefined
+}
+
+async function sendQueuedBrightness() {
+  const brightness = queuedBrightness.value
+  if (brightness === undefined || brightnessTimer !== undefined || brightnessPointer !== undefined ||
+    sendingBrightness.value !== undefined || lightBrightnessDisabled.value || light.value?.brightnessPending) return
+
+  queuedBrightness.value = undefined
+  if (brightness === light.value?.brightness && !lightBrightnessIssue.value) return
+
+  const socket = events
+  const previousBrightness = light.value?.brightness
+  sendingBrightness.value = brightness
   lightBrightnessIssue.value = ''
-  lightBrightnessSending.value = true
   try {
     await request(nightLight.brightnessPath, 'PUT', { brightness })
+    // A successful response confirms the brightness even if the matching WebSocket report arrives later.
+    if (events === socket && light.value && light.value.brightness === previousBrightness) {
+      light.value.brightness = brightness
+    }
   } catch (cause) {
-    lightBrightnessIssue.value = lightCommandIssue(cause, '亮度')
+    if (events === socket) {
+      lightBrightnessIssue.value = lightCommandIssue(cause, '亮度')
+    }
     console.warn('無法確認小夜燈亮度。', cause)
   } finally {
-    brightnessDraft.value = undefined
-    lightBrightnessSending.value = false
+    sendingBrightness.value = undefined
+    void sendQueuedBrightness()
   }
 }
+
+watch([lightBrightnessDisabled, () => light.value?.brightnessPending], ([disabled]) => {
+  if (disabled) clearQueuedBrightness()
+  else void sendQueuedBrightness()
+})
 
 async function sendVacuumCommand(button: VacuumButton) {
   if (vacuumPending.value) return
@@ -270,6 +311,7 @@ function start() {
 function stop() {
   clearTimeout(reconnectTimer)
   clearTimeout(leaseTimer)
+  clearQueuedBrightness()
   const stream = events
   events = undefined
   stream?.close()
